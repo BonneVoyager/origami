@@ -187,12 +187,18 @@ only between windows sharing their private browsing session.
 
 Drop files from Finder onto the tab strip to open them at a specific position.
 Files appear as tab-shaped previews during the drag. Multiple files open as
-adjacent tabs in their drag order, with the first selected. Pages load directly
-from `file://` URLs, with access to their containing folder for relative assets.
-Directories and missing or unreadable files are skipped. Formats WebKit cannot
-display show an explanation instead of downloading a duplicate. Drop files onto
-a website's upload target or file input to send them to that page. WebKit supplies
-native drag events and file access. Unhandled page drops do not navigate away.
+adjacent tabs in their drag order, with the first selected. Origami skips
+directories and missing or unreadable files on drop.
+
+When you open a local document, Origami gives WebKit read access only to that
+file. The exception is a local HTML page (`.html`, `.htm`, `.xhtml` or `.xht`).
+For these pages, WebKit can read the containing folder to load nearby images,
+stylesheets and scripts. If WebKit cannot display a file, Origami shows an
+explanation without downloading a duplicate.
+
+Drop files onto a website's upload target or file input to send them to that
+page. WebKit supplies native drag events and file access. Unhandled page drops
+do not navigate away.
 Website file inputs open a native macOS picker attached to their browser window,
 including multiple-file and folder uploads, with native file-type filters from
 the input's `accept` hints. Changing tabs or closing/navigating

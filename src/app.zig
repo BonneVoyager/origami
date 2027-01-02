@@ -2372,10 +2372,7 @@ fn send_(w: *Window, tab: *Tab, url: Id, asked: bool) !void {
         try w.store.savePage(tab.id, url, null);
     }
     send(tab.web, "setPageZoom:", void, .{try model.zoom(w.store.db, url)});
-    const navigation_ = if (send(url, "isFileURL", bool, .{}))
-        send(tab.web, "loadFileURL:allowingReadAccessToURL:", Id, .{ url, send(url, "URLByDeletingLastPathComponent", Id, .{}) })
-    else
-        send(tab.web, "loadRequest:", Id, .{send(o.cls("NSURLRequest"), "requestWithURL:", Id, .{url})});
+    const navigation_ = navigation.loadRequest(tab.web, send(o.cls("NSURLRequest"), "requestWithURL:", Id, .{url}));
     tab.direct(if (asked) navigation_ else null);
     if (w.native_page != null and tab == w.selected()) {
         if (w.palette_embedded) w.dismissPalette();
@@ -3224,7 +3221,7 @@ pub fn openBlockedPopup(w: *Window, tab: *Tab) !void {
     // Ordinary website requests retain their HTTP method, body and referrer.
     if (!navigation.websiteURL(url)) return;
     const web = try navigation.createRequestedWeb(w, tab, popup.configuration, url, popup.features);
-    _ = send(web, "loadRequest:", Id, .{popup.request});
+    _ = navigation.loadRequest(web, popup.request);
 }
 fn tabCloseCallback(w: *Window, sender: ui.Button) void {
     const i: usize = @intCast(sender.tag());

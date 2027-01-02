@@ -41,6 +41,30 @@ const closeWindow = app.closeWindow;
 extern "c" fn origami_extensions_allows_subframe(Id, Id, Id) bool;
 extern "c" fn origami_extensions_claims_navigation(Id, Id, Id) bool;
 extern "c" fn origami_policy(Id, isize) void;
+extern "c" var NSURLIsRegularFileKey: Id;
+
+/// A local HTML page can use nearby images, stylesheets and scripts. All
+/// other documents, including self-contained web archives, need only the file.
+fn fileReadAccessURL(url: Id) Id {
+    const extension = o.text(send(url, "pathExtension", Id, .{}));
+    for ([_][]const u8{ "html", "htm", "xhtml", "xht" }) |html| {
+        if (std.ascii.eqlIgnoreCase(extension, html)) break;
+    } else return url;
+
+    // A missing file or a directory named like a page needs no parent grant.
+    var regular: Id = null;
+    if (!send(url, "getResourceValue:forKey:error:", bool, .{ &regular, NSURLIsRegularFileKey, @as(Id, null) }) or
+        !send(regular, "boolValue", bool, .{})) return url;
+    return send(url, "URLByDeletingLastPathComponent", Id, .{});
+}
+
+pub fn loadRequest(web: Id, request: Id) Id {
+    const url = send(request, "URL", Id, .{});
+    if (send(url, "isFileURL", bool, .{}))
+        return send(web, "loadFileRequest:allowingReadAccessToURL:", Id, .{ request, fileReadAccessURL(url) });
+    return send(web, "loadRequest:", Id, .{request});
+}
+
 pub fn didStart(_: Id, _: o.Sel, web: Id, navigation: Id) callconv(.c) void {
     passkeys.cancel(web);
     if (forWeb(web)) |found| {
@@ -104,7 +128,7 @@ fn recoverLostResponse(web: Id, response: Id) void {
     const recovery = if (shown != null and send(shown, "isEqual:", bool, .{url}))
         send(web, "goToBackForwardListItem:", Id, .{item})
     else
-        send(web, "loadRequest:", Id, .{send(o.cls("NSURLRequest"), "requestWithURL:", Id, .{url})});
+        loadRequest(web, send(o.cls("NSURLRequest"), "requestWithURL:", Id, .{url}));
     o.release(tab.recovery);
     tab.recovery = o.retain(recovery);
 }
@@ -449,8 +473,7 @@ pub fn websiteURL(url: Id) bool {
 /// link on a page: by a Command-click, a middle click or the link's menu.
 /// WebKit checks where a page may send the user only when the page follows a
 /// link itself, and lets a load Origami starts reach what it refuses a page.
-/// A local file is loaded with access to its whole folder, so only a page
-/// that is itself a local file (`from`) has one opened. A `data:` link
+/// Only a local page (`from`) may open a link to a local file. A `data:` link
 /// is never opened: its page would stand under no site's name, under an
 /// address the link wrote to read like one. A chat with the agent is opened
 /// only from the agent's own pages: its server refuses a page that follows

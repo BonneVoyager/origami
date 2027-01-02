@@ -4257,6 +4257,48 @@ test "OAuth failure pages preserve error addresses without replacing canceled na
     try std.testing.expect(origami_test_desktop_isolated());
 }
 
+test "local files grant WebKit only the document unless an HTML page needs its folder" {
+    const pool = o.pool();
+    defer o.release(pool);
+    const files = try TestFiles.init();
+    defer files.deinit();
+
+    // Return the actual read grant in place of a WKNavigation. Rendering a
+    // standalone file would succeed with either scope.
+    const Probe = struct {
+        fn loadFile(_: Id, _: o.Sel, _: Id, access: Id) callconv(.c) Id {
+            return access;
+        }
+        fn scope(web: Id, url: Id) Id {
+            return navigation.loadRequest(web, send(o.cls("NSURLRequest"), "requestWithURL:", Id, .{url}));
+        }
+    };
+    const class = o.objc_allocateClassPair(o.cls("NSObject"), "OrigamiTestFileAccess", 0);
+    o.method(class, "loadFileRequest:allowingReadAccessToURL:", &Probe.loadFile, "@@:@@");
+    o.objc_registerClassPair(class);
+    const web = o.new("OrigamiTestFileAccess");
+    defer o.release(web);
+
+    for ([_][]const u8{ "report.PDF", "image.png", "drawing.svg", "page.html.txt", "saved.webarchive", "unknown.bin", "README" }) |name| {
+        const url = send(files.directory, "URLByAppendingPathComponent:", Id, .{str(name)});
+        try std.testing.expect(send(str("Standalone"), "writeToURL:atomically:encoding:error:", bool, .{ url, true, @as(usize, 4), @as(Id, null) }));
+        try std.testing.expectEqualStrings(a.absolute(url), a.absolute(Probe.scope(web, url)));
+    }
+    const missing = send(files.directory, "URLByAppendingPathComponent:", Id, .{str("missing.html")});
+    try std.testing.expect(eq(missing, Probe.scope(web, missing)));
+    const folder = send(files.directory, "URLByAppendingPathComponent:", Id, .{str("folder.html")});
+    try std.testing.expect(send(send(o.cls("NSFileManager"), "defaultManager", Id, .{}), "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", bool, .{ folder, false, @as(Id, null), @as(Id, null) }));
+    try std.testing.expect(eq(folder, Probe.scope(web, folder)));
+    const note = a.url("file:///tmp/notes.txt?title=index.html#page.htm");
+    try std.testing.expect(eq(note, Probe.scope(web, note)));
+    for ([_][]const u8{ "Café # 100%.html", "INDEX.HTM", "index.xhtml", "index.XhT" }) |name| {
+        const url = send(files.directory, "URLByAppendingPathComponent:", Id, .{str(name)});
+        try std.testing.expect(send(str("<p>Local page</p>"), "writeToURL:atomically:encoding:error:", bool, .{ url, true, @as(usize, 4), @as(Id, null) }));
+        const scope = Probe.scope(web, url);
+        try std.testing.expectEqualStrings(o.text(send(files.directory, "path", Id, .{})), o.text(send(scope, "path", Id, .{})));
+    }
+}
+
 test "a web page's link menu does not open local files" {
     const pool = o.pool();
     defer o.release(pool);
@@ -4520,7 +4562,7 @@ fn testWebMenus(w: *Window) !void {
     for ([_]Id{ one, two, three }) |url| {
         const html = str("<!doctype html><title>Context menu fixture</title><h1 id=target>Inspect this element</h1>");
         try std.testing.expect(send(html, "writeToURL:atomically:encoding:error:", bool, .{ url, true, @as(usize, 4), @as(Id, null) }));
-        _ = send(web, "loadFileURL:allowingReadAccessToURL:", Id, .{ url, directory });
+        try load(w, tab, url);
         try waitForPath(web, o.text(send(url, "path", Id, .{})));
     }
     const last = try testNavigationMenu(web, true, false);
@@ -9308,7 +9350,7 @@ test "browser menus save a captured archive or PDF and construct a native print 
     const pdf_data = send(text_view, "dataWithPDFInsideRect:", Id, .{o.rect(0, 0, 200, 200)});
     const pdf_url = send(files.directory, "URLByAppendingPathComponent:", Id, .{str("Quarterly report.PDF")});
     try std.testing.expect(send(pdf_data, "writeToURL:atomically:", bool, .{ pdf_url, true }));
-    _ = send(web, "loadFileURL:allowingReadAccessToURL:", Id, .{ pdf_url, files.directory });
+    try load(w, w.selected().?, pdf_url);
     const pdf_deadline = model.now() + 8;
     while ((!send(web, "_isDisplayingPDF", bool, .{}) or send(web, "isLoading", bool, .{})) and model.now() < pdf_deadline) pump();
     try std.testing.expect(send(web, "_isDisplayingPDF", bool, .{}));
