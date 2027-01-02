@@ -13,6 +13,11 @@ typedef void (*OrigamiExtensionsReply)(void *token, void *result, void *errorCod
 // NSString passed as URL says, when a recording could not go on. Root
 // synchronously syncs after browser mutations.
 void *origami_extensions_create(void *profileDirectoryURL, void *websiteDataStore, OrigamiExtensionsChanged, OrigamiExtensionsNavigate);
+// A borrowed NSArray of the match patterns no extension is given, whatever
+// website access the user allowed it: the store extensions are installed
+// from, where one could change which extension the user is about to add, and
+// the chats of Origami's own agent.
+void *origami_extensions_withheld(void);
 void origami_extensions_destroy(void *manager);
 void *origami_extensions_controller(void *manager);
 void origami_extensions_sync(void *manager, void *windows);
@@ -39,7 +44,7 @@ void *origami_extensions_capture_note(void *manager, void *tabIdentifier);
 // what an earlier call put there: let the tab sound and be recorded too, or
 // stop the recording.
 void origami_extensions_capture_menu(void *manager, void *tabIdentifier, void *menu);
-// extensions.get/install/cancel/setEnabled/remove/options/revealLog only. Prepare is
+// extensions.get/install/cancel/setEnabled/remove/options/allowPermissions/declinePermissions/revealLog only. Prepare is
 // exclusively initiated by native toolbar from the actual selected CWS URL.
 void origami_extensions_request(void *manager, void *method, void *params, void *token, OrigamiExtensionsReply);
 #endif

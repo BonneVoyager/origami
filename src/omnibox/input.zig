@@ -147,6 +147,16 @@ test "addressesAndSearch" {
     try std.testing.expectEqualStrings("swift & webkit", o.text(o.send(o.send(items, "firstObject", Id, .{}), "value", Id, .{})));
 }
 
+test "HTTPS is the default for public hosts and explicit schemes are preserved" {
+    const p = o.pool();
+    defer o.release(p);
+    inline for (.{ "example.com", "example.com/path?x=1", "my-site.example:8443/a", "192.168.1.1", "nas.lan" }) |text| {
+        const destination = interpret(text).?;
+        try std.testing.expectEqualStrings("https://" ++ text, address.absolute(destination.alternate orelse destination.url));
+    }
+    inline for (.{ "https://example.com", "http://example.com", "https://localhost:3000/" }) |text| try std.testing.expectEqualStrings(text, address.absolute(resolve(text)));
+}
+
 fn expectSearchFor(destination: Destination, query: []const u8) !void {
     try std.testing.expectEqualStrings("duckduckgo.com", o.text(o.send(destination.url, "host", Id, .{})));
     const components = o.send(o.cls("NSURLComponents"), "componentsWithURL:resolvingAgainstBaseURL:", Id, .{ destination.url, false });

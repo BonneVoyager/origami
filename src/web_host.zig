@@ -9,9 +9,35 @@ extern "c" var NSURLErrorFailingURLErrorKey: o.Id;
 extern "c" var NSURLErrorFailingURLStringErrorKey: o.Id;
 extern "c" fn origami_geolocation_configure(o.Id) void;
 
+pub fn failingURL(failure: o.Id) o.Id {
+    const info = o.send(failure, "userInfo", o.Id, .{});
+    if (o.send(info, "objectForKey:", o.Id, .{NSURLErrorFailingURLErrorKey})) |url| return url;
+    const text = o.send(info, "objectForKey:", o.Id, .{NSURLErrorFailingURLStringErrorKey}) orelse return null;
+    return o.send(o.cls("NSURL"), "URLWithString:", o.Id, .{text});
+}
+
+fn escaped(text: o.Id) o.Id {
+    var result = text;
+    inline for (.{ .{ "&", "&amp;" }, .{ "<", "&lt;" }, .{ ">", "&gt;" }, .{ "\"", "&quot;" } }) |replacement| {
+        result = o.send(result, "stringByReplacingOccurrencesOfString:withString:", o.Id, .{ o.string(replacement[0]), o.string(replacement[1]) });
+    }
+    return result;
+}
+
 /// Keep a failed redirect's destination attached to WebKit's error document,
 /// instead of displaying the previous page under the attempted address.
+/// Keep the original scheme even if HTTPS fails before the handshake.
 pub fn showFailure(web: o.Id, failure: o.Id) bool {
+    return show(web, failure, false);
+}
+/// The same page, as a document of no site. The page above is a document of
+/// the address that failed, as the page that did not arrive would have been,
+/// and so is open to whatever is let into that site's pages. This one is for
+/// an address whose pages let nothing in.
+pub fn showFailureApart(web: o.Id, failure: o.Id) bool {
+    return show(web, failure, true);
+}
+fn show(web: o.Id, failure: o.Id, apart: bool) bool {
     if (failure == null) return false;
     const code = o.send(failure, "code", isize, .{});
     const domain = o.send(failure, "domain", o.Id, .{});
@@ -19,30 +45,29 @@ pub fn showFailure(web: o.Id, failure: o.Id) bool {
     // WebKit reports a media-document handoff as WebKitErrorPlugInHandledLoad
     // (204). Replacing that document with an error page destroys its player.
     if ((code == 102 or code == 204) and o.send(domain, "isEqualToString:", bool, .{o.string("WebKitErrorDomain")})) return false;
-    const info = o.send(failure, "userInfo", o.Id, .{});
-    var url = o.send(info, "objectForKey:", o.Id, .{NSURLErrorFailingURLErrorKey});
-    if (url == null) {
-        const text = o.send(info, "objectForKey:", o.Id, .{NSURLErrorFailingURLStringErrorKey});
-        if (text == null) return false;
-        url = o.send(o.cls("NSURL"), "URLWithString:", o.Id, .{text});
-    }
+    const url = failingURL(failure) orelse return false;
     const scheme = o.send(url, "scheme", o.Id, .{});
     if (!o.send(scheme, "isEqualToString:", bool, .{o.string("http")}) and !o.send(scheme, "isEqualToString:", bool, .{o.string("https")})) return false;
     const selector = o.sel("_loadAlternateHTMLString:baseURL:forUnreachableURL:");
     if (!o.send(web, "respondsToSelector:", bool, .{selector})) return false;
-    var message = o.send(failure, "localizedDescription", o.Id, .{});
-    inline for (.{ .{ "&", "&amp;" }, .{ "<", "&lt;" }, .{ ">", "&gt;" } }) |replacement| {
-        message = o.send(message, "stringByReplacingOccurrencesOfString:withString:", o.Id, .{ o.string(replacement[0]), o.string(replacement[1]) });
-    }
-    const prefix = o.string(
+    const html = o.new("NSMutableString");
+    defer o.release(html);
+    const append = struct {
+        fn text(to: o.Id, value: o.Id) void {
+            o.send(to, "appendString:", void, .{value});
+        }
+    }.text;
+    append(html, o.string(
         "<!doctype html><meta charset=utf-8>" ++
             "<meta http-equiv=Content-Security-Policy content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">" ++
             "<title>Unable to open this page</title>" ++
             "<style>:root{color-scheme:light dark}body{font:16px system-ui;max-width:38em;margin:12vh auto;padding:24px}h1{font-size:24px}p{line-height:1.6}</style>" ++
             "<h1>Unable to open this page</h1><p>",
-    );
-    const html = o.send(o.send(prefix, "stringByAppendingString:", o.Id, .{message}), "stringByAppendingString:", o.Id, .{o.string("</p><p>Check the connection and reload to try again.</p>")});
-    o.send(web, "_loadAlternateHTMLString:baseURL:forUnreachableURL:", void, .{ html, url, url });
+    ));
+    append(html, escaped(o.send(failure, "localizedDescription", o.Id, .{})));
+    append(html, o.string("</p><p>Check the connection and reload to try again.</p>"));
+    const base = if (apart) o.send(o.cls("NSURL"), "URLWithString:", o.Id, .{o.string("about:blank")}) else url;
+    o.send(web, "_loadAlternateHTMLString:baseURL:forUnreachableURL:", void, .{ html, base, url });
     return true;
 }
 

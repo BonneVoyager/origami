@@ -6,8 +6,10 @@ const ui = @import("ui.zig");
 const palette = @import("palette.zig");
 const palette_chrome = @import("palette_chrome.zig");
 const tab_cell = @import("tab_cell.zig");
+const tab_colors = @import("tab_colors.zig");
 const page_contents = @import("page_contents.zig");
 const tab_strip = @import("tab_strip.zig");
+const sidebar_ui = @import("sidebar_toolbar.zig");
 const tab_trails = @import("tab_trails.zig");
 const tab_motion = @import("tab_animation.zig");
 const tab_drag = @import("tab_drag.zig");
@@ -128,8 +130,21 @@ extern "c" fn origami_appearance_frame(Id, Id, c_long, f64, bool, f64, f64, f64,
 fn channels(color: chrome_look.Color) [3]f64 {
     return .{ @as(f64, @floatFromInt(color.r)) / 255, @as(f64, @floatFromInt(color.g)) / 255, @as(f64, @floatFromInt(color.b)) / 255 };
 }
+fn newAppIcon(icon: chrome_look.AppIcon) Id {
+    // Passing nil to AppKit restores the bundle's Classic icon.
+    const bytes = icon.embeddedAlternate() orelse return null;
+    const data = send(o.cls("NSData"), "dataWithBytesNoCopy:length:freeWhenDone:", Id, .{ bytes.ptr, bytes.len, false });
+    return send(send(o.cls("NSImage"), "alloc", Id, .{}), "initWithData:", Id, .{data});
+}
+fn setAppIcon(icon: chrome_look.AppIcon) void {
+    const image = newAppIcon(icon);
+    defer o.release(image);
+    send(application, "setApplicationIconImage:", void, .{image});
+}
 pub fn loadLook() void {
+    const previous_icon = look.app_icon;
     look = if (database) |db| chrome_look.load(db) else .{};
+    if (previous_icon != look.app_icon) setAppIcon(look.app_icon);
     content_inset = look.frame_padding;
     const saved = if (database) |db| std.fmt.parseFloat(f64, o.text(db.setting("tabs.sidebarWidth") catch null)) catch tab_strip.sidebar_width else tab_strip.sidebar_width;
     sidebar_width = std.math.clamp(saved, sidebar_min, sidebar_max);
@@ -216,34 +231,59 @@ pub const Tab = struct {
     observation: Id = null,
     url: Id = null,
     title: Id = null,
+    title_from_chat: bool = false,
     draft: Id = null,
     draft_bang: bang.Input = .{},
     last_url: Id = null,
     visit: ?i64 = null,
     navigation: Id = null,
+    /// The navigation the user started through Origami (an address, a bookmark,
+    /// Back or Forward), until another one starts or the tab stops loading.
+    /// Only this one shows where the tab is going before it gets there; see
+    /// `navigation.shownURL`.
+    direction: Id = null,
     navigation_source: ?i64 = null,
     awaiting_response: bool = false,
     navigation_pending: bool = false,
     navigation_recorded: bool = false,
+    visit_budget: model.VisitBudget = .{},
     cell: ?tab_cell.Cell = null,
     /// The tab this one was opened from, when it was opened from one.
     source: Id = null,
     /// The trail of tabs opened from this one is folded.
     collapsed: bool = false,
+    /// The color the user gave the tab. Its trail shows it too.
+    color: ?tab_colors.Color = null,
     favicon: Id = null,
     icon_candidates: Id = null,
     icon_candidate: usize = 0,
     icon_generation: u64 = 0,
+    web_icon_offered: bool = false,
     blocked_popup: ?BlockedPopup = null,
-    /// Set when the user cancels an app prompt. The document can ask again only
-    /// from a user gesture, so a script cannot reopen the prompt in a loop.
+    /// Set when the user cancels an app prompt, or the page takes it away by
+    /// navigating. The tab can ask again only from a user gesture, until the
+    /// user sends it somewhere: a script cannot reopen the prompt in a loop,
+    /// not even by starting a navigation that goes nowhere in between.
     app_link_dismissed: bool = false,
+    /// The address of the last request WebKit was allowed to make for the
+    /// tab's own page. When that address answers with a redirect to an app
+    /// link, it is the one asking, not the page the tab is leaving.
+    requested: Id = null,
     /// An app link requested while the tab was in the background. Like Chrome's
     /// tab-modal prompt, it is shown when the user selects the tab, unless the
     /// tab navigates first.
     pending_app_link: ?PendingAppLink = null,
     /// The load that replaces a navigation whose response WebKit lost.
     recovery: Id = null,
+    /// A page opened this tab's view, and no page of its own has arrived in
+    /// it: the view holds the empty document its opener can write into.
+    page_opened: bool = false,
+    /// The view has shown nothing yet: no page has arrived in it, and it is
+    /// still hidden. Such a tab can say where it is going, so nothing in it
+    /// may ask the user anything under that address.
+    pub fn awaitsPage(self: *Tab) bool {
+        return self.web != null and send(self.web, "_committedURL", Id, .{}) == null and send(self.web, "alphaValue", f64, .{}) == 0;
+    }
     pub fn clearBlockedPopup(self: *Tab) void {
         if (self.blocked_popup) |popup| popup.deinit();
         self.blocked_popup = null;
@@ -251,6 +291,15 @@ pub const Tab = struct {
     pub fn clearPendingAppLink(self: *Tab) void {
         if (self.pending_app_link) |link| link.deinit();
         self.pending_app_link = null;
+    }
+    /// `asked` is what WebKit returned for a navigation the user asked Origami
+    /// for, or null when none is on its way any more.
+    pub fn direct(self: *Tab, asked: Id) void {
+        _ = o.retain(asked);
+        o.release(self.direction);
+        self.direction = asked;
+        // Where the user sends the tab may ask for an app again.
+        if (asked != null) self.app_link_dismissed = false;
     }
     fn deinit(self: *Tab) void {
         agent.left(o.text(self.url), "");
@@ -283,11 +332,20 @@ pub const Tab = struct {
         o.release(self.draft);
         o.release(self.last_url);
         o.release(self.navigation);
+        o.release(self.direction);
+        o.release(self.requested);
         alloc.destroy(self);
     }
     pub fn stopObserving(self: *Tab) void {
         observations.origami_observation_stop(self.observation);
         self.observation = null;
+    }
+    pub fn invalidateIconLookup(self: *Tab) void {
+        self.icon_generation += 1;
+        self.web_icon_offered = false;
+        o.release(self.icon_candidates);
+        self.icon_candidates = null;
+        self.icon_candidate = 0;
     }
     fn observeNewPage(self: *Tab) void {
         self.awaitPaint();
@@ -346,7 +404,17 @@ const BookmarkPrompt = struct {
         o.release(self.url);
     }
 };
-pub const Dialog = struct { tab: *Tab, block: Id, kind: enum { alert, confirm, prompt, permission, app_link, notice, bookmark }, origin: Id = null, permission_kinds: []const policies.Kind = &.{}, app_link: ?AppLink = null, bookmark: ?BookmarkPrompt = null };
+/// `origin` is who asks: the site for a permission or an app link, and the
+/// frame a page's message or prompt came from. `shown` is the system uptime at
+/// which the dialog appeared.
+pub const Dialog = struct { tab: *Tab, block: Id, kind: enum { alert, confirm, prompt, permission, app_link, notice, bookmark }, origin: Id = null, permission_kinds: []const policies.Kind = &.{}, app_link: ?AppLink = null, bookmark: ?BookmarkPrompt = null, shown: f64 = 0 };
+/// How long a permission prompt ignores Allow after it appears, in seconds. A
+/// page decides when the prompt comes up, so a click or a key the user aimed
+/// at whatever stood there a moment before must not grant anything.
+pub const permission_delay: f64 = 0.5;
+fn uptime() f64 {
+    return send(send(o.cls("NSProcessInfo"), "processInfo", Id, .{}), "systemUptime", f64, .{});
+}
 const FilePanel = struct { tab: *Tab, session: Id };
 const WindowAction = struct { window: *Window, action: Action };
 fn commandClicked(context: WindowAction, _: ui.Button) void {
@@ -361,6 +429,8 @@ pub const Window = struct {
     mode: Mode = .regular,
     popup: bool = false,
     popup_header: ?page_contents.Contents = null,
+    /// "Not Secure" or "Not loaded", before the popup's address.
+    popup_mark: ?sidebar_ui.PopupMark = null,
     session: ?*browser_session.Session = null,
     private_badge: Id = null,
     extension_toolbar: Id = null,
@@ -388,6 +458,10 @@ pub const Window = struct {
     strip_doc: Id,
     strip_tabs: Id,
     vertical_tabs: bool = false,
+    sidebar_toolbar: ?sidebar_ui.Toolbar = null,
+    navigation_buttons: bool = true,
+    address_bar: bool = true,
+    reload_button: bool = true,
     /// Vertical tabs nest each tab under the one it was opened from.
     trails: bool = model.default_trails,
     trail_tree: tab_trails.Trails = .{},
@@ -480,6 +554,9 @@ pub const Window = struct {
         const cached = self.iconCache().forPage(url);
         const previous_origin = a.origin(a.url(o.text(tab.url)));
         const same_origin = previous_origin != null and eq(previous_origin, a.origin(url));
+        // A hash change or pushState keeps the document's pending icon.
+        // A new document invalidates it separately in didStart.
+        if (!same_origin) tab.invalidateIconLookup();
         if (cached == null and same_origin and tab.favicon != null) return;
         const image = o.retain(cached);
         o.release(tab.favicon);
@@ -495,6 +572,8 @@ pub const Window = struct {
         std.debug.assert(tab.web == null and tab.kind == .web);
         self.configureWeb(config);
         tab.web = web_host.create(native_ui.bounds(self.content), config, delegate, self.mode == .private, userAgent());
+        tab.page_opened = false;
+        self.iconCache().attach(tab.web);
         tab.observeNewPage();
         self.syncCapture(tab);
     }
@@ -584,7 +663,12 @@ pub const Window = struct {
                     tab.web = internal_bridge.create(native_ui.bounds(self.content), "OrigamiWebView", page, internal_requests.internalDispatch);
                     if (tab.web == null) return error.InternalPageUnavailable;
                     tab.observeNewPage();
-                } else if (tab.kind == .web and o.text(tab.url).len > 0) try load(self, tab, a.url(o.text(tab.url)));
+                } else if (tab.kind == .web) {
+                    if (self.store.takePendingChat(tab.id)) |request| {
+                        defer o.release(request);
+                        try load(self, tab, request);
+                    } else if (o.text(tab.url).len > 0) try load(self, tab, a.url(o.text(tab.url)));
+                }
                 try updated.append(alloc, tab);
             }
             const tab = updated.items[updated.items.len - 1];
@@ -593,6 +677,7 @@ pub const Window = struct {
                 tab.source = if (rows.isNull(4)) null else o.retain(str(rows.text(4)));
             }
             tab.collapsed = rows.integer(5) != 0;
+            tab.color = if (rows.isNull(6)) null else tab_colors.Color.parse(rows.text(6));
         }
         for (self.tabs.items) |tab| {
             var found = false;
@@ -654,6 +739,15 @@ pub const Window = struct {
         var end = index + 1;
         while (end < self.tabs.items.len and self.trail_tree.node(end).depth > depth) end += 1;
         return end - index - 1;
+    }
+    /// The color a tab shows: its own, or else that of the nearest colored
+    /// tab whose trail it is in.
+    pub fn tabColor(self: *Window, index: usize) ?tab_colors.Color {
+        var at = index;
+        while (true) {
+            if (self.tabs.items[at].color) |color| return color;
+            at = self.trail_tree.node(at).parent orelse return null;
+        }
     }
     fn visibleRowCount(self: *Window) usize {
         var count: usize = 0;
@@ -821,14 +915,20 @@ pub const Window = struct {
                 tab.cell.?.opening = self.rendered_tab_count != 0;
                 const menu = o.new("NSMenu");
                 send(menu, "setDelegate:", void, .{delegate});
-                _ = menus.menuItem(menu, "Close Tab", "closeTabItem:", "", 0, @intCast(i));
-                _ = menus.menuItem(menu, "Close Other Tabs", "closeOthersItem:", "", 0, @intCast(i));
-                _ = menus.menuItem(menu, "Move to New Window", "moveTabItem:", "", 0, @intCast(i));
-                _ = menus.menuItem(menu, "Copy Address", "copyTabItem:", "", 0, @intCast(i));
+                _ = menus.menuItem(menu, "Close Tab", "closeTabItem:", "", 0, 0);
+                _ = menus.menuItem(menu, "Close Other Tabs", "closeOthersItem:", "", 0, 0);
+                menus.separator(menu);
+                _ = menus.menuItem(menu, "Move to New Window", "moveTabItem:", "", 0, 0);
+                _ = menus.menuItem(menu, "Copy Address", "copyTabItem:", "", 0, 0);
                 for (0..send(menu, "numberOfItems", usize, .{})) |item_index| {
-                    send(send(menu, "itemAtIndex:", Id, .{item_index}), "setRepresentedObject:", void, .{tab.id});
+                    const item = send(menu, "itemAtIndex:", Id, .{item_index});
+                    if (!send(item, "isSeparatorItem", bool, .{})) send(item, "setRepresentedObject:", void, .{tab.id});
                 }
-                self.addTabBarMenuItems(menu);
+                menus.separator(menu);
+                menus.addTabColorRow(menu, tab.id);
+                // The whole cell shows the tab's menu, its close and fold
+                // controls too. The gaps between cells show the bar's.
+                send(ui.native.id(tab.cell.?.root), "setMenu:", void, .{menu});
                 send(ui.native.id(tab.cell.?.button), "setMenu:", void, .{menu});
                 if (tab.cell.?.contents.capture_button) |capture| send(ui.native.id(capture), "setMenu:", void, .{menu});
                 o.release(menu);
@@ -865,7 +965,8 @@ pub const Window = struct {
         if (self.popup) {
             send(ui.native.id(contents.root), "setAccessibilityRole:", void, .{str(if (tab.blocked_popup != null) "AXGroup" else "AXStaticText")});
             const address = o.text(tab.url);
-            contents.update(if (address.len > 0) address else "about:blank", tab.favicon, tab.kind.symbol());
+            contents.updateAddress(if (address.len > 0) address else "about:blank", tab.favicon, tab.kind.symbol());
+            if (self.popup_mark) |*marked| if (marked.update(tab)) self.layout();
             return;
         }
         if (tab.cell) |*cell| {
@@ -874,14 +975,15 @@ pub const Window = struct {
             origami_tab_drag_bind(ui.native.id(cell.button), self.strip_doc, tab.id, preview_content, tab.title);
             if (self.mode == .private) {
                 cell.setStyle(.classic);
-                if (cell.glass != null) {
-                    send(cell.glass, "setTintColor:", void, .{privateColor(0.10)});
-                } else native_ui.background(ui.native.id(cell.root), if (tab == current) self.contentBackground(current) else privateColor(0.18), 6);
+                if (cell.glass == null) native_ui.background(ui.native.id(cell.root), if (tab == current) self.contentBackground(current) else privateColor(0.18), 6);
             }
+            cell.setCapsuleColor(self.tabColor(index), if (self.mode == .private) privateColor(0.10) else null);
         }
     }
     pub fn updateWindowTitle(self: *Window) void {
-        const title = if (self.selected()) |tab| menus.tabMenuTitle(tab) else str("Origami");
+        const current = self.selected();
+        if (self.sidebar_toolbar) |toolbar| toolbar.update(current);
+        const title = if (current) |tab| menus.tabMenuTitle(tab) else str("Origami");
         const suffix = if (self.mode == .private) " — Origami — Private Browsing" else " — Origami";
         send(self.native, "setTitle:", void, .{send(title, "stringByAppendingString:", Id, .{str(suffix)})});
     }
@@ -908,39 +1010,79 @@ pub const Window = struct {
         if (!std.meta.eql(v(self.strip_doc).frame(), frame)) native_ui.frame(self.strip_doc, frame);
         if (!std.meta.eql(v(self.strip_tabs).frame(), frame)) native_ui.frame(self.strip_tabs, frame);
         for (self.tabs.items) |tab| if (tab.cell) |*cell| cell.layout(geometry, animate);
+        self.layoutTints(geometry, animate);
         if (self.new_tab_button) |button| {
             if (self.new_tab_vertical != self.vertical_tabs) {
                 self.new_tab_vertical = self.vertical_tabs;
                 self.new_tab_icon.?.view().setFrame(o.rect(if (self.vertical_tabs) page_contents.leading + (page_contents.glyph_size - page_contents.icon_size) / 2 else 6, 7, 16, 16));
                 send(ui.native.id(self.new_tab_icon.?), "setContentTintColor:", void, .{if (self.vertical_tabs) native_ui.color("secondaryLabelColor") else native_ui.color("labelColor")});
                 self.new_tab_title.?.view().setHidden(!self.vertical_tabs);
+                // The button hovers as its neighbors do: with a row's backdrop in
+                // the sidebar, with the controls' square beside horizontal tabs.
+                send(ui.native.id(button), "setHoverBackground:", void, .{@as(Id, null)});
+                native_ui.remove(self.new_tab_hover);
                 if (self.vertical_tabs) {
                     native_ui.background(ui.native.id(button), native_ui.color("clearColor"), 15);
                     send(send(ui.native.id(button), "layer", Id, .{}), "setMasksToBounds:", void, .{true});
                     self.new_tab_hover = tab_cell.hoverBackdrop(button.view());
                     if (self.mode == .private) send(self.new_tab_hover, "setTintColor:", void, .{privateColor(0.10)});
-                    send(self.new_tab_hover, "setHidden:", void, .{true});
-                    send(ui.native.id(button), "addSubview:positioned:relativeTo:", void, .{ self.new_tab_hover, @as(isize, -1), ui.native.id(self.new_tab_icon.?) });
                 } else {
-                    send(ui.native.id(button), "setHoverBackground:", void, .{@as(Id, null)});
-                    native_ui.remove(self.new_tab_hover);
-                    self.new_tab_hover = null;
+                    self.new_tab_hover = native_ui.view("OrigamiHoverSquare", .{});
+                    native_ui.add(ui.native.id(button), self.new_tab_hover);
+                    o.release(self.new_tab_hover);
                 }
+                send(self.new_tab_hover, "setHidden:", void, .{true});
+                send(ui.native.id(button), "addSubview:positioned:relativeTo:", void, .{ self.new_tab_hover, @as(isize, -1), ui.native.id(self.new_tab_icon.?) });
                 send(ui.native.id(button), "setHoverBackground:", void, .{self.new_tab_hover});
             }
             self.new_tab_title.?.view().setFrame(o.rect(page_contents.title_x, 6, @max(0, geometry.width - page_contents.title_x - page_contents.trailing), 18));
             const target = o.rect(if (geometry.vertical) tab_strip.inset else geometry.buttonX(), if (geometry.vertical) geometry.buttonX() else 5, if (geometry.vertical) geometry.width else tab_strip.button_width, 30);
             if (!std.meta.eql(button.view().frame(), target)) tab_motion.frame(ui.native.id(button), target, animate);
-            native_ui.frame(self.new_tab_hover, native_ui.bounds(ui.native.id(button)));
+            const hover = sidebar_ui.hover_size;
+            native_ui.frame(self.new_tab_hover, if (geometry.vertical) native_ui.bounds(ui.native.id(button)) else o.rect((target.size.width - hover) / 2, (target.size.height - hover) / 2, hover, hover));
         }
         self.cutSidebar(animate);
+    }
+    /// A colored tab has one tint behind it and the rows of its trail. With
+    /// no trails on screen it lies behind that tab alone.
+    fn layoutTints(self: *Window, geometry: tab_strip.Layout, animate: bool) void {
+        const tabs = self.tabs.items;
+        for (tabs, 0..) |tab, i| {
+            const cell = if (tab.cell) |*value_| value_ else continue;
+            const own = (if (tab.color != null) cell.place(geometry) else null) orelse {
+                cell.layoutTint(null, .{}, 0, null, false, false);
+                continue;
+            };
+            var left = own.origin.x;
+            var top = own.origin.y;
+            var right = left + own.size.width;
+            var bottom = top + own.size.height;
+            for (tabs[i + 1 ..][0..self.trailLength(i)]) |inner| {
+                const row = (inner.cell orelse continue).place(geometry) orelse continue;
+                left = @min(left, row.origin.x);
+                top = @min(top, row.origin.y);
+                right = @max(right, row.origin.x + row.size.width);
+                bottom = @max(bottom, row.origin.y + row.size.height);
+            }
+            // A colored tab inside a colored trail lies on that trail's tint.
+            var under: Id = null;
+            var above = self.trail_tree.node(i).parent;
+            while (above) |p| : (above = self.trail_tree.node(p).parent) {
+                const outer = tabs[p].cell orelse continue;
+                if (outer.tint == null) continue;
+                under = outer.tint;
+                break;
+            }
+            const margin: f64 = if (geometry.vertical) tab_cell.tint_margin else 0;
+            cell.layoutTint(tab.color, o.rect(left, top - margin, right - left, bottom - top + margin * 2), tab_strip.row_height / 2 + margin, under, animate, self.rendered_tab_count != 0);
+        }
     }
     /// The sidebar ends below its last row and the window leaves the rest of
     /// that column out, so whatever is behind the window shows.
     fn sidebarCut(self: *Window) ?o.Rect {
         if (!sidebar_cut or !self.vertical_tabs or self.popup or self.full_screen) return null;
         const size = native_ui.bounds(self.root).size;
-        const top = content_top + self.tabLayout().buttonX() + tab_strip.row_height + sidebar_cut_margin;
+        const top = v(self.strip).frame().origin.y + self.tabLayout().buttonX() + tab_strip.row_height + sidebar_cut_margin;
         if (size.height - top < sidebar_cut_min) return null;
         return o.rect(0, top, content_inset + self.sidebarWidth(), size.height - top);
     }
@@ -1000,16 +1142,20 @@ pub const Window = struct {
         const tab = self.selected() orelse return;
         if (tab.cell) |cell| _ = send(self.strip_doc, "scrollRectToVisible:", bool, .{cell.root.frame()});
     }
+    /// What a right-click on the bar shows, away from any tab: the header of
+    /// the sidebar and the space around the tabs.
     fn addTabBarMenuItems(self: *Window, menu: Id) void {
         const extensions_item = menus.menuItem(menu, "Extensions", "tabBarExtensions:", "", 0, 0);
         send(extensions_item, "setIdentifier:", void, .{str("OrigamiExtensionMenu")});
         send(extensions_item, "setRepresentedObject:", void, .{self.store.window});
+        menus.separator(menu);
         const toggle = menus.menuItem(menu, "Vertical Tabs", "toggleVerticalTabs:", "", 0, 0);
         send(toggle, "setRepresentedObject:", void, .{self.store.window});
         send(toggle, "setState:", void, .{@as(isize, if (self.vertical_tabs) 1 else 0)});
         const trails = menus.menuItem(menu, "Trails", "toggleTrails:", "", 0, 0);
         send(trails, "setRepresentedObject:", void, .{self.store.window});
         send(trails, "setState:", void, .{@as(isize, if (self.trails) 1 else 0)});
+        menus.updateSidebarMenu(menu, self);
     }
     /// The tab whose cell is under `location`, in window coordinates.
     fn tabAt(self: *Window, location: o.Point) ?*Tab {
@@ -1043,10 +1189,13 @@ pub const Window = struct {
         const available = native_ui.bounds(self.root).size.width - content_inset * 2 - 240;
         return @max(sidebar_min, @min(sidebar_width, available));
     }
-    pub fn verticalHeaderMenu(self: *Window, point: o.Point) Id {
-        if (self.popup or !self.vertical_tabs or self.overlay != null or self.file_panel != null or !tab_drag.contains(point, o.rect(0, 0, content_inset + self.sidebarWidth(), content_top))) return null;
-        const tab = self.selected() orelse return null;
-        return if (tab.cell) |cell| send(ui.native.id(cell.button), "menu", Id, .{}) else null;
+    /// The bar's own menu, for a point of the bar that is outside the tabs:
+    /// above them in the sidebar, before them in the title bar.
+    pub fn headerMenu(self: *Window, point: o.Point) Id {
+        if (self.popup or self.overlay != null or self.file_panel != null) return null;
+        const strip = v(self.strip).frame();
+        const header = if (self.vertical_tabs) o.rect(0, 0, content_inset + self.sidebarWidth(), strip.origin.y) else o.rect(0, 0, strip.origin.x, strip.size.height);
+        return if (tab_drag.contains(point, header)) send(self.strip_doc, "menu", Id, .{}) else null;
     }
     pub fn setVerticalTabs(self: *Window, vertical: bool) !void {
         try self.store.db.setSetting("tabs.vertical", if (vertical) "1" else "0");
@@ -1126,30 +1275,53 @@ pub const Window = struct {
             origami_appearance_fill(view);
         }
         var strip_right = size.width - 12;
+        var strip_top = content_top;
+        const accessory_x: f64 = if (vertical and self.navigation_buttons) 82 + sidebar_ui.navigation_width else 82;
+        const sidebar_right = content_inset + tabs_width;
         if (self.private_badge != null) {
             const window_control = send(self.native, "standardWindowButton:", Id, .{@as(usize, 2)});
             const control_frame = send(self.root, "convertRect:fromView:", o.Rect, .{ send(window_control, "frame", o.Rect, .{}), send(window_control, "superview", Id, .{}) });
             const margin = @max(0, 82 + tab_cell.inset - control_frame.origin.x - control_frame.size.width);
             const label_size = send(self.private_badge, "fittingSize", o.Size, .{});
-            const label_x = if (vertical) 82 else size.width - margin - label_size.width;
-            native_ui.frame(self.private_badge, o.rect(label_x, (40 - label_size.height) / 2, label_size.width, label_size.height));
+            const wrap = vertical and accessory_x + label_size.width + 8 > sidebar_right;
+            const label_x = if (vertical) (if (wrap) content_inset + 10 else accessory_x + 4) else size.width - margin - label_size.width;
+            const label_y = if (wrap) strip_top else (40 - label_size.height) / 2;
+            native_ui.frame(self.private_badge, o.rect(label_x, label_y, label_size.width, label_size.height));
+            if (wrap) strip_top += label_size.height + 4;
             strip_right = label_x - margin;
         }
         if (!self.popup and self.extension_toolbar != null and extension_manager != null) {
-            const available = if (vertical) content_inset + tabs_width - 82 else strip_right - 200;
-            const width = @min(@max(0, available), origami_extensions_toolbar_width(extension_manager, self.native));
-            native_ui.frame(self.extension_toolbar, o.rect(if (vertical) 82 else strip_right - width, 0, width, 40));
+            const desired = origami_extensions_toolbar_width(extension_manager, self.native);
+            // The extension overflow button needs at least one 30 pt slot plus its inset.
+            const wrap = vertical and desired > 0 and sidebar_right - accessory_x < 36;
+            const left = if (wrap) content_inset else accessory_x;
+            // Beside horizontal tabs, the controls before them keep their room too.
+            const available = if (vertical) sidebar_right - left else strip_right - 200 - sidebar_ui.Toolbar.stripMinimum(self);
+            const width = @min(@max(0, available), desired);
+            native_ui.frame(self.extension_toolbar, o.rect(if (vertical) left else strip_right - width, if (wrap) strip_top else 0, width, 40));
+            if (wrap) strip_top += 40;
             if (!vertical) strip_right -= width;
         }
+        if (!self.popup and self.sidebar_toolbar == null) {
+            self.sidebar_toolbar = sidebar_ui.Toolbar.init(self);
+            self.sidebar_toolbar.?.update(self.selected());
+        }
+        var strip_left: f64 = 82;
+        if (self.sidebar_toolbar) |toolbar| {
+            // A popup window shows its address in place of tabs and has no controls.
+            toolbar.root.setHidden(self.popup);
+            if (vertical) strip_top = toolbar.layout(self, tabs_width, strip_top) else if (!self.popup) strip_left = toolbar.layoutStrip(self, strip_right);
+        }
         if (self.popup_header) |*header| {
-            const frame = o.rect(82, 5, @max(0, strip_right - 82), 30);
+            const left = if (self.popup_mark) |marked| marked.layout(82, strip_right) else 82;
+            const frame = o.rect(left, 5, @max(0, strip_right - left), 30);
             header.root.setFrame(frame);
             header.layout(frame.size.width);
         }
         native_ui.frame(self.strip, if (vertical)
-            o.rect(content_inset, content_top, tabs_width, @max(0, size.height - content_top - content_inset))
+            o.rect(content_inset, strip_top, tabs_width, @max(0, size.height - strip_top - content_inset))
         else
-            o.rect(82, 0, @max(0, strip_right - 82), 40));
+            o.rect(strip_left, 0, @max(0, strip_right - strip_left), 40));
         native_ui.frame(self.strip_scroll, native_ui.bounds(self.strip));
         // The grip covers the gap between the sidebar and the page, and a little of each.
         send(self.sidebar_resizer, "setHidden:", void, .{!vertical});
@@ -1306,6 +1478,7 @@ pub const Window = struct {
             self.popup_header = page_contents.Contents.init(v(header), "globe");
             self.popup_header.?.configurePopupAction(&self.ui_scope, v(header), self, openBlockedPopupClicked);
             self.popup_header.?.configureCaptureAction(&self.ui_scope, v(header), self, captureMarkClicked);
+            self.popup_mark = sidebar_ui.PopupMark.init(self.root);
         }
         if (!self.popup) {
             var frame = send(self.native, "frame", o.Rect, .{});
@@ -1394,6 +1567,7 @@ pub const Window = struct {
         const search_icon = ui.image(v(contents), .{ .symbol = "magnifyingglass", .frame = o.rect(20, 22, 24, 24), .point_size = 20 });
         palette_chrome.secondaryImage(search_icon);
         self.input = ui.native.id(self.ui_scope.textField(v(contents), .{ .placeholder = self.palettePlaceholder(), .frame = o.rect(56, 20, w - 130, 32), .on_change = ui.onChange(ui.TextField, self, textChanged), .on_command = ui.onCommand(self, textCommand), .bordered = false, .draws_background = false, .font_size = 20, .accessibility_label = "Command Palette Input" }));
+        send(self.input, "setIdentifier:", void, .{str("OrigamiPaletteInput")});
         if (self.palette_embedded) {
             if (self.selected()) |tab| {
                 self.bang_input = tab.draft_bang;
@@ -1608,19 +1782,17 @@ pub const Window = struct {
                 });
                 return;
             }
+            const origin = r.source_visit orelse if (self.selected()) |tab| tab.visit else null;
             if (modifiers & command != 0) {
                 if (modifiers & option != 0) {
-                    _ = try self.childWindowFrom(url, true, r.source_visit orelse if (self.selected()) |tab| tab.visit else null);
+                    _ = try self.childWindowFrom(url, true, origin);
                 } else {
-                    _ = try self.addLinkTabFrom(try self.store.selected(), url, modifiers & shift != 0, r.source_visit orelse if (self.selected()) |tab| tab.visit else null);
+                    _ = try self.addLinkTabFrom(try self.store.selected(), url, modifiers & shift != 0, origin);
                 }
             } else {
-                const origin = r.source_visit orelse if (self.selected()) |tab| tab.visit else null;
                 const id = try self.store.navigate(url);
                 try model.setVisitSource(self.store.db, id, origin);
-                for (self.tabs.items) |tab| {
-                    if (eq(tab.id, id)) try load(self, tab, url);
-                }
+                for (self.tabs.items) |tab| if (eq(tab.id, id)) try load(self, tab, url);
             }
             self.dismissPalette();
             try self.sync();
@@ -1735,6 +1907,7 @@ pub const Window = struct {
         self.dismissPalette();
         self.ensurePanelSpace();
         self.dialog = dialog;
+        self.dialog.?.shown = uptime();
         const size = native_ui.bounds(self.root).size;
         const overlay = self.dim();
         const w = @min(520, size.width - 48);
@@ -1757,7 +1930,7 @@ pub const Window = struct {
                 .permission => .permission,
                 else => unreachable,
             };
-            const dialog_ui = rui_dialogs.webDialog(self, dialog_kind, o.text(message), o.text(if (kind == .permission) origin else tab.url));
+            const dialog_ui = rui_dialogs.webDialog(self, dialog_kind, o.text(message), o.text(origin));
             dialog_ui.setFrame(native_ui.bounds(panel));
             native_ui.add(panel, dialog_ui.view());
             self.dialog_ui = dialog_ui;
@@ -1766,7 +1939,7 @@ pub const Window = struct {
         }
         _ = ui.label(v(panel), .{ .text = "Website Message", .frame = o.rect(24, 24, w - 48, 26), .font_size = 20, .color = .primary });
         _ = ui.label(v(panel), .{ .text = o.text(message), .frame = o.rect(24, 66, w - 48, 100), .font_size = 14, .color = .primary });
-        _ = ui.label(v(panel), .{ .text = o.text(tab.url), .frame = o.rect(24, h - 84, w - 48, 18), .font_size = 11, .color = .secondary });
+        _ = ui.label(v(panel), .{ .text = o.text(origin), .frame = o.rect(24, h - 84, w - 48, 18), .font_size = 11, .color = .secondary });
         self.dialog_input = ui.native.id(self.ui_scope.textField(v(panel), .{ .placeholder = "Response", .frame = o.rect(24, 160, w - 48, 28), .on_change = ui.onChange(ui.TextField, self, textChanged), .on_command = ui.onCommand(self, textCommand) }));
         ui.native.textField(self.dialog_input).setText(o.text(default_text));
         _ = self.ui_scope.button(v(panel), .{ .title = "Cancel", .frame = o.rect(w - 210, h - 54, 88, 32), .tag = 0, .on_click = ui.onClick(self, dialogCancel) });
@@ -1823,9 +1996,10 @@ pub const Window = struct {
     pub fn showAppLink(self: *Window, tab: *Tab, url: Id, scheme: []const u8, origin: Id, apps: Id) void {
         const choices = send(apps, "count", usize, .{});
         const host = if (origin != null) send(a.url(o.text(origin)), "host", Id, .{}) else null;
+        const rememberable = app_links.rememberable(origin);
         var h: f64 = 162;
         if (choices > 1) h += 72;
-        if (origin != null) h += 30;
+        if (rememberable) h += 30;
         const surface = self.presentDialog(.{ .tab = tab, .block = null, .kind = .app_link, .origin = o.retain(origin) }, h);
         const panel = surface.panel;
         const w = surface.width;
@@ -1835,7 +2009,10 @@ pub const Window = struct {
         var buffer: [512]u8 = undefined;
         const title = ui.label(v(panel), .{ .text = "", .frame = o.rect(84, 24, w - 108, 26), .font_size = 20, .color = .primary });
         const requester = if (origin != null) o.text(origin) else "This page";
-        _ = ui.label(v(panel), .{ .text = std.fmt.bufPrint(&buffer, "{s} wants to open this link in an app.", .{requester}) catch requester, .frame = o.rect(84, 54, w - 108, 20), .font_size = 13, .color = .secondary });
+        const asking = ui.label(v(panel), .{ .text = std.fmt.bufPrint(&buffer, "{s} wants to open this link in an app.", .{requester}) catch requester, .frame = o.rect(84, 54, w - 108, 20), .font_size = 13, .color = .secondary });
+        // A long name is cut at its start (NSLineBreakByTruncatingHead is 3),
+        // where it cannot be made to read as another site's.
+        send(ui.native.id(asking), "setLineBreakMode:", void, .{@as(usize, 3)});
         const link = ui.label(v(panel), .{ .text = a.absolute(url), .frame = o.rect(84, 78, w - 108, 16), .font_size = 11, .monospaced = true, .color = .secondary });
         send(ui.native.id(link), "setLineBreakMode:", void, .{@as(usize, 4)});
         send(ui.native.id(link), "setToolTip:", void, .{str(a.absolute(url))});
@@ -1853,8 +2030,9 @@ pub const Window = struct {
             y += 42;
         }
         var always: ?ui.Checkbox = null;
-        if (origin != null) {
+        if (rememberable) {
             always = self.ui_scope.checkbox(v(panel), .{ .title = std.fmt.bufPrint(&buffer, "Always allow {s} to open {s}: links in this app", .{ o.text(host), scheme }) catch "Always allow this site to open these links", .frame = o.rect(22, y, w - 46, 22) });
+            send(send(ui.native.id(always.?), "cell", Id, .{}), "setLineBreakMode:", void, .{@as(usize, 3)});
             y += 30;
         }
         // Last, so while hidden it only adds space above the buttons.
@@ -1881,6 +2059,10 @@ pub const Window = struct {
     }
     pub fn finishDialog(self: *Window, accepted: bool) void {
         const d = self.dialog orelse return;
+        // A prompt the page chose the moment for can take a click or a key
+        // that was already on its way to the page. Opening an app with the
+        // page's link waits like allowing a permission does.
+        if (accepted and (d.kind == .permission or d.kind == .app_link) and uptime() - d.shown < permission_delay) return;
         const text = if (accepted and self.dialog_input != null) str(ui.native.textField(self.dialog_input).text()) else null;
         if (d.kind == .permission and accepted) savePermission(self, d, .allow);
         if (d.app_link) |link| {
@@ -1945,10 +2127,14 @@ pub fn extensionsChanged() callconv(.c) void {
     syncCaptures();
     for (windows.items) |w| if (!w.closed) w.layout();
 }
+/// Whether extensions are told of the tab's page. A chat with Origami's agent
+/// is the user speaking to it, so it is kept as an internal page is: a tab
+/// with no page, address or title for an extension to read or to drive.
 pub fn extensionVisible(tab: *Tab) bool {
     if (tab.kind != .web) return false;
     const text = o.text(tab.url);
     if (text.len == 0 or std.mem.eql(u8, text, "about:blank") or std.mem.startsWith(u8, text, "about:blank#")) return true;
+    if (agent.owns(a.url(text))) return false;
     const scheme = o.text(send(a.url(text), "scheme", Id, .{}));
     return std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https");
 }
@@ -2013,6 +2199,8 @@ pub fn performExtensionNavigation(op: c_int, native: Id, tab_id: Id, url: Id) !I
         const absolute = a.absolute(url);
         const blank = std.mem.eql(u8, absolute, "about:blank") or std.mem.startsWith(u8, absolute, "about:blank#");
         if (!std.ascii.eqlIgnoreCase(scheme, "https") and !std.ascii.eqlIgnoreCase(scheme, "http") and !blank) return error.InvalidParameters;
+        // Nor a chat with the agent: opening one asks the agent for it.
+        if (agent.owns(url)) return error.InvalidParameters;
     }
     if (op == 4 or op == 7) {
         // A sign-in page gets what a website's own sign-in pop-up gets: a small
@@ -2033,7 +2221,7 @@ pub fn performExtensionNavigation(op: c_int, native: Id, tab_id: Id, url: Id) !I
         if (eq(candidate.id, tab_id) and extensionVisible(candidate)) break candidate;
     } else return error.NotAvailable;
     switch (op) {
-        0 => try load(w, tab, url),
+        0 => try loadUnasked(w, tab, url),
         2 => {
             try w.store.select(tab.id);
             try w.sync();
@@ -2068,17 +2256,32 @@ pub fn notifyInternal(page: internal_pages.Page, db: ?sql.Database) void {
         for (w.tabs.items) |tab| if (pageForKind(tab.kind) == page and tab.web != null) internal_bridge.notify(tab.web, page);
     }
 }
-/// tabs.vertical or tabs.trails; a private session without its own choice follows the regular profile.
-fn tabSetting(db: sql.Database, key: []const u8) !bool {
+/// A private session without its own choice follows the regular profile.
+fn tabSetting(db: sql.Database, key: []const u8, default: bool) !bool {
     if (try db.setting(key)) |choice| return eqText(choice, "1");
-    if (database) |regular| if (regular.handle != db.handle) return tabSetting(regular, key);
-    return if (std.mem.eql(u8, key, "tabs.trails")) model.default_trails else false;
+    if (database) |regular| if (regular.handle != db.handle) {
+        if (try regular.setting(key)) |choice| return eqText(choice, "1");
+    };
+    return default;
 }
-/// Settings wrote tabs.vertical or tabs.trails; show them in every window of that profile.
+/// Only read changed keys. A private window keeps the defaults it inherited
+/// when it opened, even if the regular profile has since changed them.
+pub fn loadSidebarControls(w: *Window, changed: std.EnumSet(settings_service.SidebarControl)) !void {
+    var it = changed.iterator();
+    while (it.next()) |key| {
+        const field = switch (key) {
+            .@"tabs.addressBar" => &w.address_bar,
+            .@"tabs.navigationButtons" => &w.navigation_buttons,
+            .@"tabs.reloadButton" => &w.reload_button,
+        };
+        field.* = try tabSetting(w.store.db, @tagName(key), true);
+    }
+}
+/// Settings wrote tabs.vertical or tabs.trails. Apply them to this profile.
 pub fn tabSettingsChanged(db: sql.Database) !void {
     for (windows.items) |w| if (!w.closed and w.store.db.handle == db.handle) {
-        try w.showTrails(try tabSetting(db, "tabs.trails"));
-        try w.showVerticalTabs(try tabSetting(db, "tabs.vertical"));
+        try w.showTrails(try tabSetting(db, "tabs.trails", model.default_trails));
+        try w.showVerticalTabs(try tabSetting(db, "tabs.vertical", false));
         return;
     };
 }
@@ -2094,12 +2297,15 @@ pub fn searchDefault() settings_service.SearchDefault {
     return settings_service.searchDefault(database orelse return .engine);
 }
 /// The agent server costs a web process and a listening port, so it runs only
-/// once an agent is chosen to answer searches, and then until Origami quits.
-/// The agent's own process comes and goes with use.
-pub fn startAgent() void {
+/// while an agent that needs it is chosen to answer searches: choosing none,
+/// or one that answers on its own site, stops it and closes the port. A chat
+/// left open says that it lost the agent when it next asks, and reloads into
+/// the same conversation once the agent is chosen again. The agent's own
+/// process comes and goes with use.
+pub fn agentChanged() void {
     const db = database orelse return;
-    const provider = settings_service.searchAgent(db) orelse return;
-    if (provider.harness() != null) agent.start(db, profileDirectory());
+    const provider = settings_service.searchAgent(db);
+    if (provider != null and provider.?.harness() != null) agent.start(db, profileDirectory()) else agent.stop();
 }
 pub fn eq(x: Id, y: Id) bool {
     return x == y or (x != null and y != null and send(x, "isEqual:", bool, .{y}));
@@ -2157,25 +2363,35 @@ fn userAgent() Id {
     var buf: [512]u8 = undefined;
     return str(std.fmt.bufPrint(&buf, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{s} Safari/605.1.15", .{if (version == null) "26.0" else o.text(version)}) catch unreachable);
 }
+/// Sends the tab where the user asked: it says so at once.
 pub fn load(w: *Window, tab: *Tab, url: Id) !void {
+    return send_(w, tab, url, true);
+}
+/// Sends the tab where something other than the user chose: an extension
+/// did. A tab that shows a page goes on naming that page until the
+/// destination replaces it, as for a link the page follows itself. Otherwise
+/// the address of a site the user trusts would stand over a page that is
+/// still on screen, and still running, for as long as that site takes to answer.
+pub fn loadUnasked(w: *Window, tab: *Tab, url: Id) !void {
+    return send_(w, tab, url, tab.web == null or send(tab.web, "_committedURL", Id, .{}) == null);
+}
+fn send_(w: *Window, tab: *Tab, url: Id, asked: bool) !void {
     try model.ensureVisitSource(w.store.db, tab.id, tab.visit);
     w.ensureWebView(tab);
     if (w.file_panel) |panel| if (panel.tab == tab) w.cancelFilePanel();
     if (w.dialog) |d| if (d.tab == tab) {
         w.finishDialog(false);
     };
-    w.navigationIcon(tab, url);
-    o.release(tab.url);
-    tab.url = o.retain(str(a.absolute(url)));
-    w.updateTabMetadata(tab);
-    try w.store.db.execute("UPDATE tabs SET url=? WHERE id=?", &.{ value(tab.url), value(tab.id) });
-    send(tab.web, "setPageZoom:", void, .{try model.zoom(w.store.db, url)});
-    if (send(url, "isFileURL", bool, .{})) {
-        _ = send(tab.web, "loadFileURL:allowingReadAccessToURL:", Id, .{ url, send(url, "URLByDeletingLastPathComponent", Id, .{}) });
-    } else {
-        const request = send(o.cls("NSURLRequest"), "requestWithURL:", Id, .{url});
-        _ = send(tab.web, "loadRequest:", Id, .{request});
+    if (asked) {
+        w.navigationIcon(tab, url);
+        o.release(tab.url);
+        tab.url = o.retain(str(a.absolute(url)));
+        w.updateTabMetadata(tab);
+        try w.store.savePage(tab.id, url, null);
     }
+    send(tab.web, "setPageZoom:", void, .{try model.zoom(w.store.db, url)});
+    const navigation_ = navigation.loadRequest(tab.web, send(o.cls("NSURLRequest"), "requestWithURL:", Id, .{url}));
+    tab.direct(if (asked) navigation_ else null);
     if (w.native_page != null and tab == w.selected()) {
         if (w.palette_embedded) w.dismissPalette();
         w.clearNativePage();
@@ -2318,8 +2534,13 @@ pub fn makeWindowConfigured(existing: Id, url: Id, create_initial: bool, mode: W
     if (existing == null and options.popup) try db.execute("UPDATE windows SET popup=1 WHERE id=?", &.{value(w.store.window)});
     w.popup = try db.scalar("SELECT popup FROM windows WHERE id=?", &.{value(w.store.window)}) != 0;
     // A child window the session has no choice for keeps its parent's tabs.
-    w.vertical_tabs = if (parent != null and try db.setting("tabs.vertical") == null) parent.?.vertical_tabs else try tabSetting(db, "tabs.vertical");
-    w.trails = if (parent != null and try db.setting("tabs.trails") == null) parent.?.trails else try tabSetting(db, "tabs.trails");
+    w.vertical_tabs = if (parent != null and try db.setting("tabs.vertical") == null) parent.?.vertical_tabs else try tabSetting(db, "tabs.vertical", false);
+    w.trails = if (parent != null and try db.setting("tabs.trails") == null) parent.?.trails else try tabSetting(db, "tabs.trails", model.default_trails);
+    if (parent) |p| {
+        w.address_bar = p.address_bar;
+        w.navigation_buttons = p.navigation_buttons;
+        w.reload_button = p.reload_button;
+    } else try loadSidebarControls(w, .full);
     send(doc, "setVertical:", void, .{w.vertical_tabs});
     w.configureTabScroller();
     const strip_menu = o.new("NSMenu");
@@ -2416,15 +2637,12 @@ pub fn perform(w: *Window, action: Action) !void {
             try w.sync();
         },
         .reopen_window => try restoreClosedWindow(w),
-        .back => {
-            _ = send(w.web(), "goBack", Id, .{});
-        },
-        .forward => {
-            _ = send(w.web(), "goForward", Id, .{});
-        },
+        .back => if (w.selected()) |tab| tab.direct(send(tab.web, "goBack", Id, .{})),
+        .forward => if (w.selected()) |tab| tab.direct(send(tab.web, "goForward", Id, .{})),
         .reload, .reload_origin => {
             if (w.selected()) |tab| {
                 if (pageForKind(tab.kind)) |page| internal_bridge.load(tab.web, page) else {
+                    tab.app_link_dismissed = false;
                     _ = if (action == .reload) send(tab.web, "reload", Id, .{}) else send(tab.web, "reloadFromOrigin", Id, .{});
                 }
             }
@@ -2559,7 +2777,7 @@ fn windowEvent(self: Id, _: o.Sel, event: Id) callconv(.c) void {
     if (kind == 3 or (kind == 1 and send(event, "modifierFlags", usize, .{}) & control != 0)) {
         if (forNative(self)) |w| {
             const point = send(w.root, "convertPoint:fromView:", o.Point, .{ send(event, "locationInWindow", o.Point, .{}), @as(Id, null) });
-            if (w.verticalHeaderMenu(point)) |menu| {
+            if (w.headerMenu(point)) |menu| {
                 _ = o.retain(menu);
                 defer o.release(menu);
                 send(o.cls("NSMenu"), "popUpContextMenu:withEvent:forView:", void, .{ menu, event, w.root });
@@ -2705,6 +2923,9 @@ fn keyEquivalent(self: Id, _: o.Sel, event: Id) callconv(.c) bool {
         }
     }
     if ((key == 36 or key == 76) and flags == 0 and w.dialog_ui != null) {
+        // Return answers a page's message, so it must not also grant a
+        // permission that comes up in the message's place.
+        if (w.dialog) |d| if (d.kind == .permission) return true;
         w.finishDialog(true);
         return true;
     }
@@ -2831,8 +3052,8 @@ export fn origami_tab_drag_detach(strip: Id, id: Id, x: f64, y: f64) Id {
     const found = tabForDrag(id) orelse return null;
     if (found.window != w) return null;
     var frame = v(w.native).frame();
-    frame.origin.x = x - (w.tabs.items[found.index].cell.?.root.frame().size.width / 2) - (if (w.vertical_tabs) content_inset + tab_strip.inset else @as(f64, 82));
-    frame.origin.y = y - frame.size.height + (if (w.vertical_tabs) content_top + 20 else @as(f64, 20));
+    frame.origin.x = x - (w.tabs.items[found.index].cell.?.root.frame().size.width / 2) - (if (w.vertical_tabs) content_inset + tab_strip.inset else v(w.strip).frame().origin.x);
+    frame.origin.y = y - frame.size.height + (if (w.vertical_tabs) v(w.strip).frame().origin.y + 20 else @as(f64, 20));
     const other = makeWindowModeAt(null, null, false, w.mode, w, frame) catch |err| {
         report(err);
         return null;
@@ -3018,7 +3239,7 @@ pub fn openBlockedPopup(w: *Window, tab: *Tab) !void {
     // Ordinary website requests retain their HTTP method, body and referrer.
     if (!navigation.websiteURL(url)) return;
     const web = try navigation.createRequestedWeb(w, tab, popup.configuration, url, popup.features);
-    _ = send(web, "loadRequest:", Id, .{popup.request});
+    _ = navigation.loadRequest(web, popup.request);
 }
 fn tabCloseCallback(w: *Window, sender: ui.Button) void {
     const i: usize = @intCast(sender.tag());
@@ -3053,6 +3274,13 @@ fn tabHoverChanged(context: ?*anyopaque, host: Id, hovering: bool) callconv(.c) 
         w.updateTrailControls();
         return;
     }
+}
+/// The user picked a swatch of a tab's menu: no color, or a color's place.
+pub export fn origami_tab_color_picked(id: Id, choice: isize) void {
+    const target = tabForDrag(id) orelse return;
+    const w = target.window;
+    w.store.setColor(w.tabs.items[target.index].id, if (tab_colors.chosen(choice)) |color| @tagName(color) else null) catch |e| return report(e);
+    w.sync() catch |e| report(e);
 }
 pub fn closeItem(_: Id, _: o.Sel, sender: Id) callconv(.c) void {
     const target = tabForDrag(send(sender, "representedObject", Id, .{})) orelse return;
@@ -3124,6 +3352,13 @@ fn dismissFindCallback(w: *Window, _: ui.Button) void {
     w.dismissFind();
 }
 fn dialogAccept(w: *Window, _: ui.Button) void {
+    // A key held down since before the prompt appeared goes on repeating into
+    // its default button. Only a fresh press answers a page's app prompt.
+    if (w.dialog) |d| if (d.kind == .app_link) {
+        const event = send(application, "currentEvent", Id, .{});
+        // NSEventTypeKeyDown is 10.
+        if (event != null and send(event, "type", usize, .{}) == 10 and send(event, "isARepeat", bool, .{})) return;
+    };
     w.finishDialog(true);
 }
 fn dialogCancel(w: *Window, _: ui.Button) void {
@@ -3166,7 +3401,10 @@ pub fn textCommand(w: *Window, field: ui.TextField, key: ui.Command) bool {
     }
     if (id != w.input) {
         if (key == .submit) {
-            if (w.dialog != null) w.finishDialog(true) else w.find(currentModifiers() & shift != 0);
+            // The Find field can be open, and typed in, while a page asks for
+            // something. Return there goes on finding: it is no answer to a
+            // prompt, least of all one that Return is kept from answering.
+            if (w.dialog != null and id != w.find_input) w.finishDialog(true) else w.find(currentModifiers() & shift != 0);
             return true;
         }
         return false;
@@ -3390,16 +3628,15 @@ fn requestPermission(web: Id, origin: Id, kinds: []const policies.Kind, message:
         return;
     };
     const url = policies.originURL(origin);
-    const decision = policies.requestDecision(found.window.store.db, kinds, url) catch {
+    const decision = policies.queryDecision(found.window.store.db, kinds, url) catch {
         origami_permission(handler, 2);
         return;
     };
-    notifyInternal(.settings, found.window.store.db);
     if (decision != .ask) {
         origami_permission(handler, permissionValue(decision));
         return;
     }
-    if (found.window.selected() != found.tab) {
+    if (!mayAsk(found.window, found.tab)) {
         origami_permission(handler, 2);
         return;
     }
@@ -3466,26 +3703,49 @@ fn appOpened(context: ?*anyopaque, failure: Id) callconv(.c) void {
         return;
     };
 }
-fn alert(_: Id, _: o.Sel, web: Id, message: Id, _: Id, handler: Id) callconv(.c) void {
+/// Whether a tab's page may put a message, a prompt or a file panel before the
+/// user. Each covers the window, so only the page the user is looking at may:
+/// one from another tab would appear over this one. A view that has shown
+/// nothing yet may not either. It can say where it is going, and the empty
+/// document in it belongs to the page that opened it.
+fn mayAsk(w: *Window, tab: *Tab) bool {
+    return w.selected() == tab and !tab.awaitsPage();
+}
+/// Who a page's message or prompt is from: the site of the frame that asked.
+/// The tab's address does not say. It is the address of the page, which can
+/// embed another site's frame, and it can be where the tab is going. A frame
+/// of no website, such as a file, is named by its own address.
+fn asker(web: Id, frame: Id) Id {
+    const origin = a.origin(policies.originURL(send(frame, "securityOrigin", Id, .{})));
+    const address = a.absolute(send(send(frame, "request", Id, .{}), "URL", Id, .{}));
+    const source = origin orelse str(if (address.len > 0) address else "about:blank");
+    if (frame == null or send(frame, "isMainFrame", bool, .{})) return source;
+    if (origin != null and eq(origin, a.origin(send(web, "_committedURL", Id, .{})))) return source;
+    return send(str("Embedded page at "), "stringByAppendingString:", Id, .{source});
+}
+fn alert(_: Id, _: o.Sel, web: Id, message: Id, frame: Id, handler: Id) callconv(.c) void {
     const found = forWeb(web) orelse {
         origami_alert_done(handler);
         return;
     };
-    found.window.showDialog(found.tab, message, null, handler, null, .alert);
+    if (!mayAsk(found.window, found.tab)) return origami_alert_done(handler);
+    found.window.showDialog(found.tab, message, null, handler, asker(web, frame), .alert);
 }
-fn confirm(_: Id, _: o.Sel, web: Id, message: Id, _: Id, handler: Id) callconv(.c) void {
+fn confirm(_: Id, _: o.Sel, web: Id, message: Id, frame: Id, handler: Id) callconv(.c) void {
     const found = forWeb(web) orelse {
         origami_confirm_done(handler, false);
         return;
     };
-    found.window.showDialog(found.tab, message, null, handler, null, .confirm);
+    if (!mayAsk(found.window, found.tab)) return origami_confirm_done(handler, false);
+    found.window.showDialog(found.tab, message, null, handler, asker(web, frame), .confirm);
 }
-fn prompt(_: Id, _: o.Sel, web: Id, message: Id, default_text: Id, _: Id, handler: Id) callconv(.c) void {
+fn prompt(_: Id, _: o.Sel, web: Id, message: Id, default_text: Id, frame: Id, handler: Id) callconv(.c) void {
     const found = forWeb(web) orelse {
         origami_prompt_done(handler, null);
         return;
     };
-    found.window.showDialog(found.tab, message, default_text, handler, null, .prompt);
+    if (!mayAsk(found.window, found.tab)) return origami_prompt_done(handler, null);
+    found.window.showDialog(found.tab, message, default_text, handler, asker(web, frame), .prompt);
 }
 fn openPanel(_: Id, _: o.Sel, web: Id, parameters: Id, _: Id, handler: Id) callconv(.c) void {
     const found = forWeb(web) orelse {
@@ -3493,7 +3753,7 @@ fn openPanel(_: Id, _: o.Sel, web: Id, parameters: Id, _: Id, handler: Id) callc
         return;
     };
     const w = found.window;
-    if (w.selected() != found.tab or w.overlay != null) {
+    if (!mayAsk(w, found.tab) or w.overlay != null) {
         origami_open_panel_done(handler, null);
         return;
     }
@@ -3648,6 +3908,7 @@ pub fn closeWindow(w: *Window) void {
     w.palette_ui = null;
     for (w.tabs.items) |tab| endTabActivity(w, tab, if (terminating) .quit else .close);
     w.closed = true;
+    w.store.clearPendingChats();
     syncExtensions();
     for (w.tabs.items) |tab| tab.deinit();
     w.tabs.clearRetainingCapacity();
@@ -3655,8 +3916,13 @@ pub fn closeWindow(w: *Window) void {
     w.trail_tree = .{};
     o.release(w.drag_trail);
     w.drag_trail = null;
-    if (w.popup_header) |*header| header.root.remove();
+    if (w.popup_header) |*header| {
+        header.root.remove();
+        header.deinit();
+    }
     w.popup_header = null;
+    if (w.popup_mark) |marked| marked.root.remove();
+    w.popup_mark = null;
     if (!terminating) {
         const saved = w.store.snapshotWindow() catch |e| blk: {
             report(e);
@@ -3762,7 +4028,7 @@ fn start() !void {
     loadLook();
     const workspace = send(o.cls("NSWorkspace"), "sharedWorkspace", Id, .{});
     send(send(workspace, "notificationCenter", Id, .{}), "addObserver:selector:name:object:", void, .{ delegate, o.sel("displayOptionsChanged:"), NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, @as(Id, null) });
-    startAgent();
+    agentChanged();
     const profile_url = send(o.cls("NSURL"), "fileURLWithPath:isDirectory:", Id, .{ directory, true });
     extension_manager = origami_extensions_create(profile_url, send(o.cls("WKWebsiteDataStore"), "defaultDataStore", Id, .{}), extensionsChanged, extensionNavigate);
     if (extension_manager == null) return error.ExtensionRuntimeUnavailable;
@@ -3822,6 +4088,7 @@ pub fn register() void {
     o.method(d, "menuNeedsUpdate:", &menus.menuNeedsUpdate, "v@:@");
     o.method(d, "toggleVerticalTabs:", &menus.toggleVerticalTabs, "v@:@");
     o.method(d, "toggleTrails:", &menus.toggleTrails, "v@:@");
+    o.method(d, "toggleSidebarControl:", &menus.toggleSidebarControl, "v@:@");
     o.method(d, "tabBarExtensions:", &menus.tabBarExtensions, "v@:@");
     o.method(d, "_webView:renderingProgressDidChange:", &navigation.renderingProgress, "v@:@Q");
     o.method(d, "webView:didCommitNavigation:", &navigation.didCommit, "v@:@@");

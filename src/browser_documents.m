@@ -53,7 +53,11 @@ static void presentDocumentSave(NSWindow *window, NSString *extension, NSString 
     [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
         if (response != NSModalResponseOK) return;
         NSError *error = nil;
-        [data writeToURL:panel.URL options:NSDataWritingAtomic error:&error];
+        // What a page wrote is the web's, as a download is: a web archive
+        // opens as the page it was, scripts included. The mark tells whatever
+        // opens the file where it came from.
+        if ([data writeToURL:panel.URL options:NSDataWritingAtomic error:&error])
+            [panel.URL setResourceValue:@{(__bridge NSString *)kLSQuarantineTypeKey: (__bridge NSString *)kLSQuarantineTypeWebDownload} forKey:NSURLQuarantinePropertiesKey error:nil];
         documentError(window, error);
     }];
 }

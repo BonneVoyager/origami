@@ -52,6 +52,9 @@ pub const Store = struct {
     db: Database,
     window: o.Id,
     palette: bool = false,
+    // New tabs are materialized from SQLite on the next sync. Keep their
+    // initial chat requests in memory only, even when several open at once.
+    pending_chats: o.Id = null,
     pub fn init(db: Database, existing: o.Id) !Store {
         const id = existing orelse uuid();
         try db.execute("INSERT OR IGNORE INTO windows(id,position) VALUES (?,(SELECT COALESCE(MAX(position),-1)+1 FROM windows))", &.{obj(id)});
@@ -59,7 +62,19 @@ pub const Store = struct {
         return self;
     }
     pub fn deinit(self: *Store) void {
+        self.clearPendingChats();
         o.release(self.window);
+    }
+    pub fn clearPendingChats(self: *Store) void {
+        o.release(self.pending_chats);
+        self.pending_chats = null;
+    }
+    /// Transfer the initial request once. A restored tab never has one.
+    pub fn takePendingChat(self: Store, id: o.Id) o.Id {
+        const url = o.send(self.pending_chats, "objectForKey:", o.Id, .{id}) orelse return null;
+        _ = o.retain(url);
+        o.send(self.pending_chats, "removeObjectForKey:", void, .{id});
+        return url;
     }
     pub fn selected(self: Store) !o.Id {
         return self.db.string("SELECT selected_tab_id FROM windows WHERE id=?", &.{obj(self.window)});
@@ -68,7 +83,7 @@ pub const Store = struct {
         return @intCast(try self.db.scalar("SELECT count(*) FROM tabs WHERE window_id=?", &.{obj(self.window)}));
     }
     pub fn rows(self: Store) !sql.Query {
-        return self.db.query("SELECT id,kind,url,title,source_tab_id,collapsed FROM tabs WHERE window_id=? ORDER BY position", &.{obj(self.window)});
+        return self.db.query("SELECT id,kind,url,title,source_tab_id,collapsed,color FROM tabs WHERE window_id=? ORDER BY position", &.{obj(self.window)});
     }
     pub fn add(self: *Store, kind: Kind, url: o.Id, select_tab: bool) !o.Id {
         return self.insert(kind, url, select_tab, null);
@@ -99,11 +114,16 @@ pub const Store = struct {
             try self.db.execute("UPDATE tabs SET position=position+1 WHERE window_id=? AND position>=?", &.{ obj(self.window), .{ .integer = next } });
             break :position next;
         } else try self.db.scalar("SELECT COALESCE(MAX(position),-1)+1 FROM tabs WHERE window_id=?", &.{obj(self.window)});
-        try self.db.execute("INSERT INTO tabs(id,window_id,position,kind,url,title,source_tab_id) VALUES (?,?,?,?,?,?,?)", &.{ obj(id), obj(self.window), .{ .integer = position }, t(@tagName(kind)), if (url == null) .null else t(a.absolute(url)), t(kind.title()), obj(source) });
+        const chat = url != null and a.isDuckAIChat(a.absolute(url));
+        try self.db.execute("INSERT INTO tabs(id,window_id,position,kind,url,title,source_tab_id) VALUES (?,?,?,?,?,?,?)", &.{ obj(id), obj(self.window), .{ .integer = position }, t(@tagName(kind)), if (url == null or chat) .null else t(a.absolute(url)), t(kind.title()), obj(source) });
         // A tab opened from inside a folded trail unfolds it, so the new tab shows.
         if (source != null) try self.db.execute("UPDATE tabs SET collapsed=0 WHERE id=?", &.{obj(source)});
         if (select_tab or try self.selected() == null) try self.selectRow(id);
         try self.db.exec("COMMIT");
+        if (chat) {
+            if (self.pending_chats == null) self.pending_chats = o.new("NSMutableDictionary");
+            o.send(self.pending_chats, "setObject:forKey:", void, .{ url, id });
+        }
         if (select_tab) {
             self.palette = kind == .web and url == null;
         }
@@ -160,12 +180,13 @@ pub const Store = struct {
         const current_tab = try self.selected();
         const preferred = o.retain(if (std.mem.eql(u8, o.text(current_tab), o.text(id))) try self.preferredAfterClose(id) else null);
         defer o.release(preferred);
-        try self.db.execute("INSERT INTO closed_tabs(kind,url,title,closed_at) SELECT kind,url,title,? FROM tabs WHERE id=? AND window_id=?", &.{ .{ .real = now() }, obj(id), obj(self.window) });
+        try self.db.execute("INSERT INTO closed_tabs(kind,url,title,closed_at,color) SELECT kind,url,title,?,color FROM tabs WHERE id=? AND window_id=?", &.{ .{ .real = now() }, obj(id), obj(self.window) });
         try self.leaveTrail(id);
         try self.db.execute("DELETE FROM tabs WHERE id=? AND window_id=?", &.{ obj(id), obj(self.window) });
         try self.db.exec("DELETE FROM closed_tabs WHERE sequence NOT IN (SELECT sequence FROM closed_tabs ORDER BY sequence DESC LIMIT 20)");
         try self.selectAfterRemoval(id, preferred);
         try self.db.exec("COMMIT");
+        o.send(self.pending_chats, "removeObjectForKey:", void, .{id});
         self.palette = false;
         if (try self.count() == 0) {
             _ = try self.add(.web, null, true);
@@ -179,6 +200,8 @@ pub const Store = struct {
         const kind = std.meta.stringToEnum(Kind, row.text(1)) orelse return error.InvalidTabKind;
         const url = if (row.isNull(2)) null else a.url(row.text(2));
         const id = if (kind == .web) try self.add(kind, url, true) else try self.native(kind);
+        // It comes back with the color it had; a native page already open keeps its own.
+        try self.db.execute("UPDATE tabs SET color=COALESCE(color,(SELECT color FROM closed_tabs WHERE sequence=?2)) WHERE id=?1", &.{ obj(id), .{ .integer = sequence } });
         try self.db.execute("DELETE FROM closed_tabs WHERE sequence=?", &.{.{ .integer = sequence }});
         return id;
     }
@@ -199,7 +222,7 @@ pub const Store = struct {
         try self.db.execute("INSERT INTO closed_windows(frame,selected_tab_id,closed_at,popup) SELECT frame,selected_tab_id,?,popup FROM windows WHERE id=?", &.{ .{ .real = now() }, obj(self.window) });
         const sequence = try self.db.scalar("SELECT last_insert_rowid()", &.{});
         try self.db.execute(
-            "INSERT INTO closed_window_tabs(window_sequence,id,position,kind,url,title,source_tab_id,collapsed) SELECT ?,id,position,kind,url,title,source_tab_id,collapsed FROM tabs WHERE window_id=?",
+            "INSERT INTO closed_window_tabs(window_sequence,id,position,kind,url,title,source_tab_id,collapsed,color) SELECT ?,id,position,kind,url,title,source_tab_id,collapsed,color FROM tabs WHERE window_id=?",
             &.{ .{ .integer = sequence }, obj(self.window) },
         );
         try self.db.execute("DELETE FROM windows WHERE id=?", &.{obj(self.window)});
@@ -218,9 +241,9 @@ pub const Store = struct {
         errdefer db.exec("ROLLBACK") catch {};
         try db.execute("INSERT INTO windows(id,position,selected_tab_id,frame,popup) SELECT ?,(SELECT COALESCE(MAX(position),-1)+1 FROM windows),selected_tab_id,frame,popup FROM closed_windows WHERE sequence=?", &.{ obj(id), .{ .integer = sequence } });
         try db.execute(
-            \\INSERT INTO tabs(id,window_id,position,kind,url,title,source_tab_id,collapsed)
+            \\INSERT INTO tabs(id,window_id,position,kind,url,title,source_tab_id,collapsed,color)
             \\SELECT tab.id,?1,tab.position,tab.kind,tab.url,tab.title,
-            \\  (SELECT source.id FROM closed_window_tabs AS source WHERE source.window_sequence=?2 AND source.id=tab.source_tab_id),tab.collapsed
+            \\  (SELECT source.id FROM closed_window_tabs AS source WHERE source.window_sequence=?2 AND source.id=tab.source_tab_id),tab.collapsed,tab.color
             \\FROM closed_window_tabs AS tab WHERE tab.window_sequence=?2 ORDER BY tab.position
         , &.{ obj(id), .{ .integer = sequence } });
         try db.execute("INSERT INTO tab_focus(tab_id,window_id,sequence,last_active_at) SELECT selected_tab_id,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM tab_focus),? FROM closed_windows WHERE sequence=? AND selected_tab_id IS NOT NULL", &.{ obj(id), .{ .real = now() }, .{ .integer = sequence } });
@@ -376,6 +399,10 @@ pub const Store = struct {
     pub fn setCollapsed(self: Store, id: o.Id, collapsed: bool) !void {
         try self.db.execute("UPDATE tabs SET collapsed=? WHERE id=? AND window_id=?", &.{ .{ .integer = @intFromBool(collapsed) }, obj(id), obj(self.window) });
     }
+    /// Gives the tab a color by name, or takes its color away.
+    pub fn setColor(self: Store, id: o.Id, color: ?[]const u8) !void {
+        try self.db.execute("UPDATE tabs SET color=? WHERE id=? AND window_id=?", &.{ if (color) |name| t(name) else .null, obj(id), obj(self.window) });
+    }
     pub fn present(self: *Store) void {
         self.palette = true;
     }
@@ -385,8 +412,18 @@ pub const Store = struct {
         const new = !std.mem.eql(u8, o.text(kind), "web");
         self.palette = false;
         if (new) return self.add(.web, url, true);
-        try self.db.execute("UPDATE tabs SET url=? WHERE id=?", &.{ t(a.absolute(url)), obj(selected_id) });
+        try self.savePage(selected_id, url, null);
         return selected_id;
+    }
+    /// Closed tabs and windows copy these columns. Strip chats before
+    /// binding anything to SQLite, including during provisional loads.
+    pub fn savePage(self: Store, id: o.Id, url: o.Id, title: o.Id) !void {
+        const raw = a.absolute(url);
+        if (a.isDuckAIChat(raw)) {
+            try self.db.execute("UPDATE tabs SET url=NULL,title=? WHERE id=?", &.{ t(Kind.web.title()), obj(id) });
+        } else {
+            try self.db.execute("UPDATE tabs SET url=?,title=COALESCE(?,title) WHERE id=?", &.{ t(raw), obj(title), obj(id) });
+        }
     }
     /// The most bookmarks, tabs, history and commands one search returns.
     pub const search_matches = 14;
@@ -419,18 +456,56 @@ pub fn takeVisitSource(db: Database, tab: o.Id, fallback: ?i64) !?i64 {
     try db.execute("DELETE FROM pending_visit_sources WHERE tab_id=?", &.{obj(tab)});
     return source;
 }
-pub fn recordVisit(db: Database, url: o.Id, title: []const u8, at: f64, aliases: []const o.Id, tab: o.Id, source: ?i64) !?i64 {
+/// The longest address history keeps, which is also Firefox's bound. A page
+/// writes its own address, at any length and as often as it likes, and every
+/// visit would keep a copy.
+pub const max_history_address = 64 * 1024;
+fn historyAddress(url: o.Id) ?[]const u8 {
     const scheme = o.text(o.send(url, "scheme", o.Id, .{}));
     if (!std.mem.eql(u8, scheme, "http") and !std.mem.eql(u8, scheme, "https") and !std.mem.eql(u8, scheme, "file")) return null;
+    const raw = a.absolute(url);
+    if (raw.len > max_history_address) return null;
+    return if (a.isDuckAIChat(raw)) null else raw;
+}
+/// Whether history keeps a visit to `url`: a page the user can go back to,
+/// at an address of a length worth keeping.
+pub fn remembers(url: o.Id) bool {
+    return historyAddress(url) != null;
+}
+/// Moves a visit on to the address and title its tab has reached, instead of
+/// recording another: what a tab does once it has used up `VisitBudget`.
+pub fn moveVisit(db: Database, id: i64, url: o.Id, title: []const u8) !void {
+    const u = historyAddress(url) orelse return;
+    try db.execute("UPDATE visits SET url=?,title=? WHERE id=?", &.{ t(u), t(if (title.len == 0) u else title), .{ .integer = id } });
+}
+/// How many visits one tab may add to history. A person follows links, goes
+/// back and moves about a page at the pace of a person, with a burst now and
+/// then. A page can change its own address thousands of times a second, and
+/// each change would be a visit. Past the budget the tab's last visit follows
+/// it instead, so history still ends where the tab is.
+pub const VisitBudget = struct {
+    pub const burst: f64 = 30;
+    /// Seconds for one more visit to be earned.
+    pub const interval: f64 = 2;
+    left: f64 = burst,
+    at: f64 = 0,
+    pub fn take(self: *VisitBudget, time: f64) bool {
+        self.left = @min(burst, self.left + @max(0, time - self.at) / interval);
+        self.at = time;
+        if (self.left < 1) return false;
+        self.left -= 1;
+        return true;
+    }
+};
+pub fn recordVisit(db: Database, url: o.Id, title: []const u8, at: f64, aliases: []const o.Id, tab: o.Id, source: ?i64) !?i64 {
+    const u = historyAddress(url) orelse return null;
     try db.exec("BEGIN IMMEDIATE");
     errdefer db.exec("ROLLBACK") catch {};
-    const u = a.absolute(url);
     try db.execute("INSERT INTO visits(url,title,visited_at,tab_id,source_visit_id) VALUES (?,?,?,?,(SELECT id FROM visits WHERE id=?))", &.{ t(u), t(if (title.len == 0) u else title), .{ .real = at }, obj(tab), if (source) |id| .{ .integer = id } else .null });
     const id = db.lastID();
     for (aliases) |alias| {
-        const s = o.text(o.send(alias, "scheme", o.Id, .{}));
-        if (!std.mem.eql(u8, s, "http") and !std.mem.eql(u8, s, "https") and !std.mem.eql(u8, s, "file")) continue;
-        if (!std.mem.eql(u8, u, a.absolute(alias))) try db.execute("INSERT OR IGNORE INTO visit_links(visit_id,url) VALUES (?,?)", &.{ .{ .integer = id }, t(a.absolute(alias)) });
+        const link = historyAddress(alias) orelse continue;
+        if (!std.mem.eql(u8, u, link)) try db.execute("INSERT OR IGNORE INTO visit_links(visit_id,url) VALUES (?,?)", &.{ .{ .integer = id }, t(link) });
     }
     try db.exec("COMMIT");
     return id;
@@ -441,7 +516,7 @@ pub fn recordVisitEvent(db: Database, session: []const u8, visit: i64, timestamp
 }
 
 pub fn history(db: Database, query: []const u8, limit: i64, offset: i64) !sql.Query {
-    return db.query("SELECT id,url,title,visited_at FROM visits WHERE origami_matches(?,title,url) ORDER BY visited_at DESC,id DESC LIMIT ? OFFSET ?", &.{ t(query), .{ .integer = @max(1, limit) }, .{ .integer = @max(0, offset) } });
+    return db.query("SELECT id,url,title,visited_at FROM visits WHERE origami_matches(?,title,url) AND NOT origami_is_duck_ai_chat(url) ORDER BY visited_at DESC,id DESC LIMIT ? OFFSET ?", &.{ t(query), .{ .integer = @max(1, limit) }, .{ .integer = @max(0, offset) } });
 }
 pub fn clampZoom(value: f64) f64 {
     return if (std.math.isFinite(value)) @round(@min(3, @max(0.5, value)) * 100) / 100 else 1;
@@ -780,13 +855,55 @@ test "trails keep what a closed or moved tab opened a level up, and drops join a
     const files = o.send(o.cls("NSArray"), "arrayWithObjects:count:", o.Id, .{ &urls, @as(usize, 2) });
     try s.dropFiles(files, 2, root);
     try std.testing.expectEqual(@as(i64, 2), try db.scalar("SELECT count(*) FROM tabs WHERE source_tab_id=? AND url LIKE 'file:%'", &.{obj(root)}));
-    // A closed window brings back its trails and folds.
+    // A closed window brings back its trails, folds and colors.
     try other.setCollapsed(opened, true);
+    try other.setColor(opened, "purple");
     try std.testing.expect(try other.snapshotWindow());
     const restored_id = (try Store.restoreWindow(db)).?;
     defer o.release(restored_id);
     try expectSource(db, grandchild, opened);
     try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT collapsed FROM tabs WHERE id=?", &.{obj(opened)}));
+    try std.testing.expectEqualStrings("purple", o.text(try db.string("SELECT color FROM tabs WHERE id=?", &.{obj(opened)})));
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT color IS NULL FROM tabs WHERE id=?", &.{obj(grandchild)}));
+}
+
+test "a tab keeps its color in another window and when it is closed and reopened" {
+    const p = o.pool();
+    defer o.release(p);
+    const db = try Database.open(":memory:");
+    defer db.deinit();
+    var s = try Store.init(db, null);
+    defer s.deinit();
+    var other = try Store.init(db, null);
+    defer other.deinit();
+    const kept = try s.add(.web, a.url("https://kept.test/"), true);
+    const colored = try s.add(.web, a.url("https://colored.test/"), false);
+    try s.setColor(colored, "blue");
+    // Another window's store cannot color it.
+    try other.setColor(colored, "red");
+    try std.testing.expectEqualStrings("blue", o.text(try db.string("SELECT color FROM tabs WHERE id=?", &.{obj(colored)})));
+    const rows_ = try s.rows();
+    defer rows_.deinit();
+    try std.testing.expect(try rows_.next() and rows_.isNull(6));
+    try std.testing.expect(try rows_.next());
+    try std.testing.expectEqualStrings("blue", rows_.text(6));
+    try s.moveTo(colored, 0, &other, 0, false, null);
+    try std.testing.expectEqualStrings("blue", o.text(try db.string("SELECT color FROM tabs WHERE id=? AND window_id=?", &.{ obj(colored), obj(other.window) })));
+    _ = try other.add(.web, null, false);
+    try other.close(colored);
+    const reopened = (try other.reopen()).?;
+    try std.testing.expectEqualStrings("blue", o.text(try db.string("SELECT color FROM tabs WHERE id=?", &.{obj(reopened)})));
+    try other.setColor(reopened, null);
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT color IS NULL FROM tabs WHERE id=?", &.{obj(reopened)}));
+    // A reopened native page that is already open keeps the color it has.
+    const closed_page = try s.add(.history, null, false);
+    try s.setColor(closed_page, "green");
+    try s.close(closed_page);
+    const open_page = try s.add(.history, null, false);
+    try s.setColor(open_page, "pink");
+    try std.testing.expectEqualStrings(o.text(open_page), o.text((try s.reopen()).?));
+    try std.testing.expectEqualStrings("pink", o.text(try db.string("SELECT color FROM tabs WHERE id=?", &.{obj(open_page)})));
+    _ = kept;
 }
 
 test "cross-window move preserves identity and focus; SQL search spans windows" {
@@ -875,6 +992,127 @@ test "attachment projection pins selected and expires idle pages with ten-view l
     try std.testing.expect(boundary.isNull(1));
     try std.testing.expect(!try boundary.next());
 }
+test "Duck.ai requests reach new tabs once and restore as blank tabs" {
+    const pool = o.pool();
+    defer o.release(pool);
+    const db = try Database.openEphemeral();
+    defer db.deinit();
+    var store = try Store.init(db, null);
+    defer store.deinit();
+    const first = omnibox.Engine.duckai.target().url(o.string("secret1"));
+    const second = omnibox.Engine.duckai.target().url(o.string("secret2"));
+    const normal = a.url("https://duckduckgo.com/?q=ordinary");
+    // Fail even an intermediate write of the prompt or title.
+    try db.exec(
+        \\CREATE TEMP TRIGGER no_chat_insert BEFORE INSERT ON tabs WHEN NEW.url LIKE '%secret%' OR NEW.title LIKE '%secret%' BEGIN SELECT RAISE(ABORT,'chat insert'); END;
+        \\CREATE TEMP TRIGGER no_chat_update BEFORE UPDATE ON tabs WHEN NEW.url LIKE '%secret%' OR NEW.title LIKE '%secret%' BEGIN SELECT RAISE(ABORT,'chat update'); END;
+    );
+    const selected_id = try store.add(.web, first, true);
+    const background_id = try store.addFrom(selected_id, second, false);
+    const background_request = store.takePendingChat(background_id);
+    defer o.release(background_request);
+    const selected_request = store.takePendingChat(selected_id);
+    defer o.release(selected_request);
+    try std.testing.expectEqualStrings(a.absolute(first), a.absolute(selected_request));
+    try std.testing.expectEqualStrings(a.absolute(second), a.absolute(background_request));
+    try std.testing.expect(store.takePendingChat(selected_id) == null);
+    try store.savePage(background_id, a.url("https://duck.ai/chat#thread"), o.string("secret2"));
+    _ = try store.navigate(normal);
+    try store.savePage(selected_id, normal, o.string("Ordinary"));
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM tabs WHERE url=? AND title='Ordinary'", &.{t(a.absolute(normal))}));
+    _ = try store.navigate(first);
+    try std.testing.expectEqual(@as(i64, 2), try db.scalar("SELECT count(*) FROM tabs WHERE url IS NULL AND title='New Tab'", &.{}));
+    const matches = try store.search("secret");
+    defer matches.deinit();
+    while (try matches.next()) try std.testing.expect(!std.mem.eql(u8, matches.text(4), "tab"));
+
+    try store.close(background_id);
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM closed_tabs WHERE url IS NULL AND title='New Tab'", &.{}));
+    const reopened = try store.reopen();
+    try std.testing.expect(reopened != null and store.takePendingChat(reopened) == null);
+    try std.testing.expect(try store.snapshotWindow());
+    try std.testing.expectEqual(@as(i64, 2), try db.scalar("SELECT count(*) FROM closed_window_tabs WHERE url IS NULL AND title='New Tab'", &.{}));
+    const restored = (try Store.restoreWindow(db)).?;
+    defer o.release(restored);
+    try std.testing.expectEqual(@as(i64, 2), try db.scalar("SELECT count(*) FROM tabs WHERE url IS NULL AND title='New Tab'", &.{}));
+}
+
+test "Duck.ai prompts stay out of new visits, aliases and old history suggestions" {
+    const pool = o.pool();
+    defer o.release(pool);
+    const db = try Database.openEphemeral();
+    defer db.deinit();
+    var store = try Store.init(db, null);
+    defer store.deinit();
+    const chat = omnibox.Engine.duckai.target().url(o.string("private question"));
+    try std.testing.expect(try record(db, chat, "Private question", 1, &.{}) == null);
+    const search_url = omnibox.Engine.duckduckgo.target().url(o.string("ordinary"));
+    try std.testing.expect(try record(db, search_url, "Ordinary", 2, &.{chat}) != null);
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM visits", &.{}));
+    try std.testing.expectEqual(@as(i64, 0), try db.scalar("SELECT count(*) FROM visit_links", &.{}));
+
+    // Both sides of the palette's 256-visit cutoff can contain older chats.
+    try db.exec(
+        \\INSERT INTO visits(url,title,visited_at) VALUES('https://duck.ai/chat?q=private','Private question',1);
+        \\WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i<300)
+        \\INSERT INTO visits(url,title,visited_at) SELECT 'https://history.test/'||i,'Other',i FROM n;
+        \\INSERT INTO visits(url,title,visited_at) VALUES('https://duck.ai/chat#reply','Private answer',301);
+    );
+    const matches = try store.search("private");
+    defer matches.deinit();
+    while (try matches.next()) try std.testing.expect(!std.mem.eql(u8, matches.text(4), "history"));
+    const recent = try store.search("");
+    defer recent.deinit();
+    while (try recent.next()) try std.testing.expect(!a.isDuckAIChat(recent.text(5)));
+    const rows = try history(db, "private", 100, 0);
+    defer rows.deinit();
+    try std.testing.expect(!try rows.next());
+}
+
+test "history keeps no address longer than its bound and a tab's visits come at a person's pace" {
+    const p = o.pool();
+    defer o.release(p);
+    const db = try Database.openEphemeral();
+    defer db.deinit();
+    const long = try std.testing.allocator.alloc(u8, max_history_address + 1);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'x');
+    const prefix = "https://history.test/#";
+    @memcpy(long[0..prefix.len], prefix);
+    // One byte over the bound is not kept, as a visit or as another address of one.
+    try std.testing.expect(!remembers(a.url(long)));
+    try std.testing.expect(try record(db, a.url(long), "Long", 1, &.{}) == null);
+    try std.testing.expect(remembers(a.url(long[0..max_history_address])));
+    const kept = (try record(db, a.url("https://history.test/"), "Kept", 2, &.{a.url(long)})).?;
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM visits", &.{}));
+    try std.testing.expectEqual(@as(i64, 0), try db.scalar("SELECT count(*) FROM visit_links", &.{}));
+    // A visit that moves on keeps its place and takes the new address, unless history does not keep that one.
+    try moveVisit(db, kept, a.url("https://history.test/next"), "Next");
+    try moveVisit(db, kept, a.url(long), "Long");
+    try moveVisit(db, kept, a.url("origami://settings/"), "Settings");
+    try std.testing.expectEqualStrings("https://history.test/next", o.text(try db.string("SELECT url FROM visits WHERE id=?", &.{.{ .integer = kept }})));
+    try std.testing.expectEqualStrings("Next", o.text(try db.string("SELECT title FROM visits WHERE id=?", &.{.{ .integer = kept }})));
+
+    var budget = VisitBudget{};
+    var taken: usize = 0;
+    // A thousand navigations in one instant are a burst's worth of visits.
+    for (0..1000) |_| {
+        if (budget.take(100)) taken += 1;
+    }
+    try std.testing.expectEqual(@as(usize, @intFromFloat(VisitBudget.burst)), taken);
+    // Time earns more, one at a time and never more than a burst.
+    try std.testing.expect(!budget.take(100 + VisitBudget.interval / 2));
+    try std.testing.expect(budget.take(100 + VisitBudget.interval));
+    try std.testing.expect(!budget.take(100 + VisitBudget.interval));
+    taken = 0;
+    for (0..1000) |_| {
+        if (budget.take(100000)) taken += 1;
+    }
+    try std.testing.expectEqual(@as(usize, @intFromFloat(VisitBudget.burst)), taken);
+    // A clock that steps back takes nothing away and gives nothing.
+    try std.testing.expect(!budget.take(5));
+}
+
 test "history ordering literal search aliases deletion and zoom persistence" {
     const p = o.pool();
     defer o.release(p);

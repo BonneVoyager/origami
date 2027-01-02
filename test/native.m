@@ -2,6 +2,7 @@
 #import <objc/runtime.h>
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
+#include <zlib.h>
 
 // Counts real renderer activity without retaining the WebView. The controller
 // owns the probe; the test retains it separately to inspect activity after close.
@@ -350,6 +351,7 @@ void origami_test_clipboard_install(bool enabled) {
 @property(nonatomic, strong) NSURLRequest *request;
 @property(nonatomic) NSEventModifierFlags modifierFlags;
 @property(nonatomic) WKNavigationType navigationType;
+@property(nonatomic) NSInteger buttonNumber;
 @property(nonatomic, strong) id targetFrame;
 @property(nonatomic, strong) id sourceFrame;
 @property(nonatomic) BOOL shouldPerformDownload;
@@ -492,17 +494,38 @@ void origami_test_extension_capture(void *pointer, void *tab, bool audio) {
 NSInteger origami_test_frame_policy(void *webValue, void *url, BOOL mainFrame) {
     return origami_test_navigation_policy(webValue, url, mainFrame, NO);
 }
-bool origami_test_link_policy(void *webValue, void *url, NSUInteger modifiers) {
+// WebKit numbers the buttons of a navigation action 1 (left), 2 (right) and 4 (middle).
+static bool linkPolicy(void *webValue, void *url, NSUInteger modifiers, NSInteger button) {
     WKWebView *web = (__bridge WKWebView *)webValue;
     OrigamiTestNavigationAction *action = [OrigamiTestNavigationAction new];
     action.request = [NSURLRequest requestWithURL:(__bridge NSURL *)url];
     action.modifierFlags = modifiers;
     action.navigationType = WKNavigationTypeLinkActivated;
+    action.buttonNumber = button;
     __block NSUInteger calls = 0;
     __block WKNavigationActionPolicy result = WKNavigationActionPolicyAllow;
     [web.navigationDelegate webView:web decidePolicyForNavigationAction:(id)action
         decisionHandler:^(WKNavigationActionPolicy policy) { result = policy; calls += 1; }];
     return calls == 1 && result == WKNavigationActionPolicyCancel;
+}
+bool origami_test_link_policy(void *webValue, void *url, NSUInteger modifiers) { return linkPolicy(webValue, url, modifiers, 1); }
+bool origami_test_middle_link_policy(void *webValue, void *url, NSUInteger modifiers) { return linkPolicy(webValue, url, modifiers, 4); }
+// A real middle click in the page, at a point local to the web view. Hidden
+// windows have no WindowServer dispatch, so the web view gets the pair itself.
+void origami_test_middle_click(void *webValue, double x, double y) {
+    WKWebView *web = (__bridge WKWebView *)webValue;
+    NSPoint point = [web convertPoint:NSMakePoint(x, y) toView:nil];
+    NSEvent *events[2];
+    for (int i = 0; i < 2; i++) {
+        // As for wheels, compensate for eventWithCGEvent:'s flipped screen conversion.
+        CGEventRef cg = CGEventCreateMouseEvent(NULL, i ? kCGEventOtherMouseUp : kCGEventOtherMouseDown,
+            CGPointMake(point.x, NSMaxY(NSScreen.screens.firstObject.frame) - point.y), kCGMouseButtonCenter);
+        CGEventSetIntegerValueField(cg, kCGMouseEventClickState, 1);
+        events[i] = [NSEvent eventWithCGEvent:cg];
+        CFRelease(cg);
+    }
+    [web otherMouseDown:events[0]];
+    [web otherMouseUp:events[1]];
 }
 
 // Coordinates are local to reference, never screen coordinates. Verify the real
@@ -568,33 +591,19 @@ bool origami_test_click(void *referenceValue, double x, double y, void *expected
 // Measure layout directly: firstRectForCharacterRange: is an IME API which can
 // return NSZeroRect for an insertion point in an unordered test window. Do not
 // call scrollRangeToVisible: here; the keyboard handling must do the scrolling.
-NSRect origami_test_caret_rect(void *fieldValue) {
-    NSTextField *field = (__bridge NSTextField *)fieldValue;
-    NSTextView *editor = (NSTextView *)field.currentEditor;
+NSRect origami_test_caret_rect(void *editorValue) {
+    NSTextView *editor = (__bridge NSTextView *)editorValue;
     if (!editor || !editor.string.length || editor.selectedRange.length) return NSZeroRect;
-    NSLayoutManager *layout = editor.layoutManager;
-    [layout ensureLayoutForTextContainer:editor.textContainer];
-    NSUInteger character = MIN(editor.selectedRange.location, editor.string.length - 1);
-    NSUInteger glyph = [layout glyphIndexForCharacterAtIndex:character];
-    NSRect line = [layout lineFragmentRectForGlyphAtIndex:glyph effectiveRange:NULL];
-    NSUInteger count = [layout getLineFragmentInsertionPointsForCharacterAtIndex:character
-        alternatePositions:NO inDisplayOrder:NO positions:NULL characterIndexes:NULL];
-    if (!count) return NSZeroRect;
-    CGFloat *positions = calloc(count, sizeof(CGFloat));
-    NSUInteger *indexes = calloc(count, sizeof(NSUInteger));
-    if (!positions || !indexes) { free(positions); free(indexes); return NSZeroRect; }
-    [layout getLineFragmentInsertionPointsForCharacterAtIndex:character
-        alternatePositions:NO inDisplayOrder:NO positions:positions characterIndexes:indexes];
-    NSRect result = NSZeroRect;
-    for (NSUInteger i = 0; i < count; i++) {
-        if (indexes[i] != editor.selectedRange.location) continue;
-        NSRect caret = NSMakeRect(editor.textContainerOrigin.x + line.origin.x + positions[i],
-            editor.textContainerOrigin.y + line.origin.y, 0, line.size.height);
-        result = [field convertRect:caret fromView:editor];
-        break;
-    }
-    free(positions);
-    free(indexes);
+    // Reading layoutManager would switch the editor into legacy TextKit.
+    NSTextLayoutManager *manager = editor.textLayoutManager;
+    NSTextRange *selection = manager.textSelections.firstObject.textRanges.firstObject;
+    if (!selection.isEmpty) return NSZeroRect;
+    __block NSRect result = NSZeroRect;
+    [manager enumerateTextSegmentsInRange:selection type:NSTextLayoutManagerSegmentTypeSelection options:0
+        usingBlock:^BOOL(NSTextRange *range, CGRect frame, CGFloat baseline, NSTextContainer *container) {
+            result = NSOffsetRect(frame, editor.textContainerOrigin.x, editor.textContainerOrigin.y);
+            return NO;
+        }];
     return result;
 }
 
@@ -750,6 +759,22 @@ void *origami_test_key_event(void *window, const char *characters, NSUInteger mo
     local.testWindow = (__bridge NSWindow *)window;
     local.testCharacters = text;
     return (__bridge_retained void *)local;
+}
+
+// Delivers a key press as AppKit does for one that is no Command shortcut: to
+// the window, whose first responder gets it before any key equivalent does.
+// origami_test_key asks the key equivalents first.
+bool origami_test_send_key(void *windowValue, const char *characters, unsigned short code, BOOL repeat) {
+    NSWindow *window = (__bridge NSWindow *)windowValue;
+    NSString *text = [NSString stringWithUTF8String:characters];
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:window.windowNumber context:nil characters:text charactersIgnoringModifiers:text isARepeat:repeat keyCode:code];
+    // Dequeuing makes it NSApp.currentEvent, as the event loop would.
+    [NSApp postEvent:event atStart:YES];
+    event = [NSApp nextEventMatchingMask:NSEventMaskKeyDown untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];
+    if (!event) return false;
+    [window sendEvent:event];
+    return true;
 }
 
 void *origami_test_trackpad_event(void *referenceValue, double x, double y, double delta,
@@ -1393,3 +1418,61 @@ void origami_test_document_save_complete(void *url, bool accepted) {
 }
 void *origami_test_document_print_window(void) { return (__bridge void *)documentPrintWindow; }
 bool origami_test_document_print_panel(void) { return documentPrintOperation.showsPrintPanel; }
+
+@interface NSObject (OrigamiTestExtensions)
+- (void)acceptDirectory:(NSURL *)directory identifier:(NSString *)identifier metadata:(NSDictionary *)metadata completion:(void (^)(NSError *))completion;
+- (NSURL *)staging;
+- (NSMutableDictionary *)pending;
+- (NSDictionary *)entries;
+@end
+// Stages an unpacked extension of one content script for review, by the path
+// a downloaded one takes, and returns the token its review is answered with.
+// It asks for every website, as the extensions people install do.
+void *origami_test_stage_extension(void *managerPointer, void *manifest, void *script) {
+    id manager = (__bridge id)managerPointer;
+    NSURL *directory = [[manager staging] URLByAppendingPathComponent:@"staged" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    [(__bridge NSString *)manifest writeToURL:[directory URLByAppendingPathComponent:@"manifest.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [(__bridge NSString *)script writeToURL:[directory URLByAppendingPathComponent:@"content.js"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    __block BOOL done = NO; __block NSError *failure = nil;
+    [manager acceptDirectory:directory identifier:@"abcdefghijklmnopabcdefghijklmnop" metadata:@{@"permissions": @[], @"grantableHostPermissions": @[@"http://*/*", @"https://*/*"], @"warnings": @[]} completion:^(NSError *error) { failure = error; done = YES; }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15];
+    while (!done && deadline.timeIntervalSinceNow > 0) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    if (!done || failure) return NULL;
+    return (__bridge void *)[manager pending][@"token"];
+}
+// What WebKit answers when the one installed extension asks for an address:
+// 2 when the user gave it that site, -3 when it is withheld whatever they gave.
+long origami_test_extension_access(void *managerPointer, void *url) {
+    id entry = [[(__bridge id)managerPointer entries] allValues].firstObject;
+    WKWebExtensionContext *context = [entry valueForKey:@"context"];
+    return context ? [context permissionStatusForURL:(__bridge NSURL *)url] : 0;
+}
+
+// A black one-bit PNG of the given size: however many pixels it names, its
+// bytes stay few, as a picture made to exhaust a decoder's memory would be.
+void *origami_test_png(uint32_t width, uint32_t height) {
+    NSMutableData *rows = [NSMutableData dataWithLength:(NSUInteger)height * (1 + (width + 7) / 8)];
+    uLongf packedLength = compressBound(rows.length);
+    NSMutableData *packed = [NSMutableData dataWithLength:packedLength];
+    if (compress2(packed.mutableBytes, &packedLength, rows.bytes, rows.length, 9) != Z_OK) return NULL;
+    packed.length = packedLength;
+    NSMutableData *png = [NSMutableData dataWithBytes:"\x89PNG\r\n\x1a\n" length:8];
+    void (^chunk)(const char *, NSData *) = ^(const char *type, NSData *body) {
+        uint32_t length = CFSwapInt32HostToBig((uint32_t)body.length);
+        [png appendBytes:&length length:4];
+        NSMutableData *typed = [NSMutableData dataWithBytes:type length:4];
+        [typed appendData:body];
+        [png appendData:typed];
+        uint32_t check = CFSwapInt32HostToBig((uint32_t)crc32(0, typed.bytes, (uInt)typed.length));
+        [png appendBytes:&check length:4];
+    };
+    // Width, height, one bit a pixel, greyscale.
+    uint32_t size[2] = { CFSwapInt32HostToBig(width), CFSwapInt32HostToBig(height) };
+    NSMutableData *header = [NSMutableData dataWithBytes:size length:8];
+    [header appendBytes:"\x01\x00\x00\x00\x00" length:5];
+    chunk("IHDR", header);
+    chunk("IDAT", packed);
+    chunk("IEND", [NSData data]);
+    return (__bridge_retained void *)png;
+}

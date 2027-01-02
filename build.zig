@@ -26,6 +26,7 @@ pub fn build(b: *std.Build) void {
         .name = "origami-test-fixture",
         .root_module = b.createModule(.{ .root_source_file = b.path("test/fixture.zig"), .target = target, .optimize = optimize, .link_libc = true }),
     });
+    fixture.root_module.addAnonymousImport("app_icons", .{ .root_source_file = b.path("res/app_icons.zig") });
     const fixture_options = b.addOptions();
     fixture_options.addOptionPath("path", fixture.getEmittedBin());
 
@@ -75,6 +76,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{ .root_source_file = b.path("test/fixture.zig"), .target = target, .optimize = optimize, .link_libc = true }),
         .test_runner = test_runner,
     });
+    fixture_tests.root_module.addAnonymousImport("app_icons", .{ .root_source_file = b.path("res/app_icons.zig") });
     fixture_tests.root_module.addOptions("fixture_paths", fixture_paths);
     const fixture_step = b.step("test-fixture", "Run the installer, extension package and UI API tests");
     const fixture_shards: usize = if (filter != null) 1 else 4;
@@ -164,7 +166,7 @@ fn addNativeTestRun(b: *std.Build, tests: *std.Build.Step.Compile, opts: NativeT
         run.removeEnvironmentVariable("ORIGAMI_UPDATE_TAB_SNAPSHOTS");
         // Baseline-only edits must invalidate Zig's cached native test result.
         for ([_][]const u8{ "dark", "light" }) |appearance| {
-            for ([_][]const u8{ "24-tabs", "2-tabs-680pt", "2-tabs-1180pt", "4-tabs-680pt", "4-tabs-1180pt", "12-tabs-680pt", "12-tabs-1180pt", "favicon-loading", "favicon-loaded", "favicon-loading-inactive", "favicon-loading-filled", "tab-drag-ghost", "trails", "trails-hover", "trails-folded" }) |name| {
+            for ([_][]const u8{ "24-tabs", "2-tabs-680pt", "2-tabs-1180pt", "4-tabs-680pt", "4-tabs-1180pt", "12-tabs-680pt", "12-tabs-1180pt", "favicon-loading", "favicon-loaded", "favicon-loading-inactive", "favicon-loading-filled", "tab-drag-ghost", "trails", "trails-hover", "trails-folded", "trail-colors", "tab-colors" }) |name| {
                 run.addFileInput(b.path(b.fmt("test/snapshots/tabs/{s}-{s}.png", .{ appearance, name })));
             }
         }
@@ -273,6 +275,7 @@ fn nativeModule(
     m.linkSystemLibrary("objc", .{});
     m.linkSystemLibrary("sqlite3", .{});
     m.addAnonymousImport("internal_assets", .{ .root_source_file = b.path("res/internal/assets.zig") });
+    m.addAnonymousImport("app_icons", .{ .root_source_file = b.path("res/app_icons.zig") });
     m.addAnonymousImport("agent_assets", .{ .root_source_file = b.path("res/agent/assets.zig") });
     m.addCSourceFile(.{ .file = b.path("src/agent_native.m"), .flags = &.{ "-fobjc-arc", "-fblocks" } });
     m.addCSourceFile(.{ .file = b.path("src/extensions_runtime.m"), .flags = &.{ "-fobjc-arc", "-fblocks" } });
@@ -288,6 +291,7 @@ fn nativeModule(
     m.addCSourceFile(.{ .file = b.path("src/web_zoom.m"), .flags = &.{ "-fobjc-arc", "-fblocks" } });
     m.addCSourceFile(.{ .file = b.path("src/web_transient_ui.m"), .flags = &.{ "-fobjc-arc", "-fblocks" } });
     m.addCSourceFile(.{ .file = b.path("src/tab_drag.m"), .flags = &.{ "-fobjc-arc", "-fblocks" } });
+    m.addCSourceFile(.{ .file = b.path("src/tab_color.m"), .flags = &.{ "-fobjc-arc", "-fblocks" } });
     m.addCSourceFile(.{ .file = b.path("src/sidebar_cut.m"), .flags = &.{ "-fobjc-arc", "-fblocks" } });
     m.addCSourceFile(.{ .file = b.path("src/ui_callbacks.m"), .flags = &.{ "-fobjc-arc", "-fblocks" } });
     m.addCSourceFile(.{ .file = b.path("src/appearance_native.m"), .flags = &.{ "-fobjc-arc", "-fblocks" } });

@@ -61,3 +61,6 @@ bundle before publishing it because the destination can change outside the
 cache. Internal pages and agent assets are embedded in the executable and
 copied into `Contents/Resources/` before signing. Both the standalone binary
 and the app can load these assets independently of the working directory.
+
+Settings and the Dock share the same [icons](../res/icons). The Classic
+preview comes from the signed app icon.

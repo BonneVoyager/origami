@@ -45,6 +45,7 @@ The rules that cover everything:
 - **Inputs** (`TextField.text`, `Toggle.checked`, `Slider.value`, `Picker.selection`, any node's `hovered`) are written by the renderer, so they must be a `Signal`.
 - **Rows** are a `rui.List(Row)` shown with `rui.ForEach(scope, list, context, render)`. `list.reconcile(items, .id)` makes the list equal to a slice of plain structs and keeps the rows whose key field is unchanged. `render` receives the row as a `Record`.
 - **Scrolling** is `runtime.reveal(node)`: the nearest `Scroll` around the node moves until the node is on screen, every time it is asked.
+- **Long text**: a `Text` with a `line_limit` loses its end when it does not fit. `truncates_head = true` cuts the start instead, for text whose end is the part that matters, such as a site's name.
 - **Edge fades**: a `Scroll` with `edge_fade = 16` fades its content out over 16 points at each edge the content continues past, and not at all at an edge the content rests against. `style = .plain` draws a slim thumb that takes no clicks in place of the system scroller, so it fits in an 8-point margin.
 - **Lifetime** belongs to the scope. `scope.create(T)` allocates state that dies with it, and destroying the runtime destroys everything. `Runtime.destroy` may be called from one of the runtime's own actions.
 - **No errors, no sync calls.** Running out of memory panics, so the DSL has no `try`. The renderer is told after every transaction, so there is nothing to flush; wrap several writes in `runtime.beginBatch()` / `endBatch()` to send them as one update.

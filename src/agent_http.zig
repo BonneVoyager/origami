@@ -4,15 +4,17 @@
 //! any thread. Nothing in here knows about agents, WebKit or AppKit.
 //!
 //! The socket accepts only what an agent tab sends: the exact loopback Host
-//! (so a rebound DNS name cannot reach it), no foreign Origin, GET and POST,
-//! and bounded heads and bodies.
+//! (so a rebound DNS name cannot reach it), nothing a browser says another
+//! site's page asked for, GET and POST, and bounded heads and bodies of a
+//! stated length.
 const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const http = std.http;
 
 pub const Header = http.Header;
-pub const Asset = struct { content_type: []const u8, body: []const u8 };
+/// `page` marks a document a tab may show. Everything else is a file of one.
+pub const Asset = struct { content_type: []const u8, body: []const u8, page: bool = false };
 pub const max_head = 16 * 1024;
 pub const max_body = 1024 * 1024;
 /// Concurrent tasks the server needs from its `Io`: one per connection, plus
@@ -210,10 +212,23 @@ pub const Server = struct {
     fn handle(self: *Server, request: *http.Server.Request) !void {
         const method = request.head.method;
         const target = request.head.target;
+        const path = target[0 .. std.mem.indexOfAny(u8, target, "?#") orelse target.len];
+        // Whatever answers a navigation becomes a document of this origin, a
+        // refusal or a script shown as text included, and a document of this
+        // origin may ask for any chat. Extensions are kept out of the pages by
+        // their address, so nothing else here may become one: a navigation
+        // anywhere else gets no content, which leaves the frame as it was.
+        const page = method == .GET and if (self.handler.asset(path)) |asset| asset.page else false;
+        if (!page and navigates(request)) return request.respond("", .{ .status = .no_content, .keep_alive = false, .extra_headers = &security_headers });
         if (!self.trusted(request)) return plain(request, .forbidden, "Forbidden\n");
+        // Refused before anything answers with the connection kept open, which
+        // discards an unread body by reading it. std.http's chunked reader adds
+        // to the chunk size a client names without checking for overflow, so
+        // one chunk near the largest integer would take the browser down. The
+        // agent's pages give every body a length.
+        if (request.head.transfer_encoding != .none) return plain(request, .length_required, "Length required\n");
         if (method != .GET and method != .POST) return plain(request, .method_not_allowed, "Method not allowed\n");
         if (target.len == 0 or target[0] != '/' or target.len > 2048) return plain(request, .bad_request, "Bad request\n");
-        const path = target[0 .. std.mem.indexOfAny(u8, target, "?#") orelse target.len];
         if (method == .GET) if (self.handler.asset(path)) |asset| {
             const headers = security_headers ++ [_]Header{.{ .name = "content-type", .value = asset.content_type }};
             return request.respond(asset.body, .{ .extra_headers = &headers });
@@ -235,7 +250,7 @@ pub const Server = struct {
         var iterator = request.iterateHeaders();
         while (iterator.next()) |header| try headers.append(arena, .{ .name = try arena.dupe(u8, header.name), .value = try arena.dupe(u8, header.value) });
         exchange.headers = headers.items;
-        if (method == .POST and (request.head.content_length != null or request.head.transfer_encoding != .none)) {
+        if (method == .POST and request.head.content_length != null) {
             // Reading the body invalidates the head's strings, copied above.
             var transfer: [4096]u8 = undefined;
             const body = try request.readerExpectContinue(&transfer);
@@ -320,8 +335,38 @@ pub const Server = struct {
         try body.end();
     }
 
+    /// Whether the answer to a request would be shown as a document, in a tab
+    /// or in a frame. A browser says so with every such request.
+    fn navigates(request: *const http.Server.Request) bool {
+        var iterator = request.iterateHeaders();
+        while (iterator.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "sec-fetch-mode")) {
+                if (std.ascii.eqlIgnoreCase(header.value, "navigate")) return true;
+            } else if (std.ascii.eqlIgnoreCase(header.name, "sec-fetch-dest")) {
+                inline for (.{ "document", "iframe", "frame", "embed", "object", "fencedframe" }) |shown| {
+                    if (std.ascii.eqlIgnoreCase(header.value, shown)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Whether a request is the agent's own pages' or the user's doing, rather
+    /// than another site's. The Host must be this server's, whatever name a
+    /// page reached it by. A browser then says where each request comes from:
+    /// `same-origin` is a chat page, and `none` the user, opening a chat or
+    /// restoring its tab. Anything else is a page of another site, which
+    /// includes other ports of this Mac: it can neither ask for a chat, which
+    /// starts the agent to look for it, nor send a tab to one. Origin says the
+    /// same for the requests that carry it.
+    ///
+    /// A request that does not say is refused too. Every browser that can show
+    /// a chat page says; what does not is some other program reaching this
+    /// port, perhaps on a page's word: Origami's own fetch of a site's icon
+    /// is one, and a link preview in another app is another.
     fn trusted(self: *const Server, request: *const http.Server.Request) bool {
         var host: ?[]const u8 = null;
+        var said = false;
         var iterator = request.iterateHeaders();
         while (iterator.next()) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "host")) {
@@ -329,9 +374,12 @@ pub const Server = struct {
                 host = header.value;
             } else if (std.ascii.eqlIgnoreCase(header.name, "origin")) {
                 if (!std.mem.eql(u8, header.value, self.originText())) return false;
+            } else if (std.ascii.eqlIgnoreCase(header.name, "sec-fetch-site")) {
+                if (!std.mem.eql(u8, header.value, "same-origin") and !std.mem.eql(u8, header.value, "none")) return false;
+                said = true;
             }
         }
-        return std.mem.eql(u8, host orelse return false, self.host[0..self.host_len]);
+        return said and std.mem.eql(u8, host orelse return false, self.host[0..self.host_len]);
     }
 };
 
@@ -344,6 +392,7 @@ fn plain(request: *http.Server.Request, status: http.Status, text: []const u8) !
 const Echo = struct {
     aborted: std.atomic.Value(u64) = .init(0),
     fn asset(path: []const u8) ?Asset {
+        if (std.mem.eql(u8, path, "/page")) return .{ .content_type = "text/html; charset=utf-8", .body = "<!doctype html>\n", .page = true };
         return if (std.mem.eql(u8, path, "/ui/app.js")) .{ .content_type = "text/javascript; charset=utf-8", .body = "export {};\n" } else null;
     }
     /// Answers on another thread, like the main-thread realm does.
@@ -384,7 +433,7 @@ fn exchangeText(server: *Server, gpa: std.mem.Allocator, request: []const u8) ![
     return reader.interface.allocRemaining(gpa, .limited(64 * 1024));
 }
 
-test "agent http serves assets bridges API requests and refuses foreign hosts origins and methods" {
+test "agent http serves assets bridges API requests and refuses foreign hosts origins sites and methods" {
     const gpa = std.testing.allocator;
     var threaded: Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(connections) });
     defer threaded.deinit();
@@ -395,7 +444,7 @@ test "agent http serves assets bridges API requests and refuses foreign hosts or
     const previous = try Server.start(gpa, threaded.io(), 0, handler);
     const port = previous.port;
     try std.testing.expect(port != 0);
-    gpa.free(try exchangeText(previous, gpa, try std.fmt.bufPrint(&buffer, "GET /ui/app.js HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{port})));
+    gpa.free(try exchangeText(previous, gpa, try std.fmt.bufPrint(&buffer, "GET /ui/app.js HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n", .{port})));
     previous.stop();
     const server = try Server.start(gpa, threaded.io(), port, handler);
     defer server.stop();
@@ -406,14 +455,14 @@ test "agent http serves assets bridges API requests and refuses foreign hosts or
     second.stop();
     const host = server.host[0..server.host_len];
 
-    const asset = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "GET /ui/app.js HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host}));
+    const asset = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "GET /ui/app.js HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n", .{host}));
     defer gpa.free(asset);
     try std.testing.expect(std.mem.startsWith(u8, asset, "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, asset, "content-type: text/javascript; charset=utf-8\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, asset, "content-security-policy: default-src 'none'") != null);
     try std.testing.expect(std.mem.endsWith(u8, asset, "\r\n\r\nexport {};\n"));
 
-    const posted = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "POST /api/chats/x/messages?a=1 HTTP/1.1\r\nHost: {s}\r\nOrigin: http://{s}\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{{\"text\":\"hi\"}}", .{ host, host }));
+    const posted = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "POST /api/chats/x/messages?a=1 HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nOrigin: http://{s}\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{{\"text\":\"hi\"}}", .{ host, host }));
     defer gpa.free(posted);
     try std.testing.expect(std.mem.startsWith(u8, posted, "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, posted, "transfer-encoding: chunked\r\n") != null);
@@ -423,29 +472,62 @@ test "agent http serves assets bridges API requests and refuses foreign hosts or
     for ([_][]const u8{ "POST", "/api/chats/x/messages?a=1", "{\"text\":\"hi\"}" }) |piece| try std.testing.expect(std.mem.indexOf(u8, posted, piece) != null);
 
     // Browsers reuse a connection: a streamed reply must leave it ready for the next request.
-    const reused = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "POST /api/first HTTP/1.1\r\nHost: {s}\r\nContent-Length: 3\r\n\r\noneGET /api/second HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{ host, host }));
+    const reused = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "POST /api/first HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 3\r\n\r\noneGET /api/second HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n", .{ host, host }));
     defer gpa.free(reused);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, reused, "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, reused, "/api/first").? < std.mem.indexOf(u8, reused, "/api/second").?);
 
-    const missing = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "GET /api/missing HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host}));
+    const missing = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "GET /api/missing HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n", .{host}));
     defer gpa.free(missing);
     try std.testing.expect(std.mem.startsWith(u8, missing, "HTTP/1.1 404 Not Found\r\n"));
-    const silent = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "GET /api/silent HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host}));
+    const silent = try exchangeText(server, gpa, try std.fmt.bufPrint(&buffer, "GET /api/silent HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n", .{host}));
     defer gpa.free(silent);
     try std.testing.expect(std.mem.startsWith(u8, silent, "HTTP/1.1 502 Bad Gateway\r\n"));
 
-    const refused = [_]struct { []const u8, []const u8 }{
+    const answers = [_]struct { []const u8, []const u8 }{
         .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n", "403 Forbidden" },
         .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "403 Forbidden" },
         .{ "GET /api/chats/x/stream HTTP/1.1\r\nConnection: close\r\n\r\n", "403 Forbidden" },
-        .{ "GET /nowhere HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", "404 Not Found" },
-        .{ "POST /ui/app.js HTTP/1.1\r\nHost: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "404 Not Found" },
-        .{ "DELETE /api/chats/x HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", "405 Method Not Allowed" },
+        .{ "GET /nowhere HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n", "404 Not Found" },
+        .{ "POST /ui/app.js HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "404 Not Found" },
+        .{ "DELETE /api/chats/x HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n", "405 Method Not Allowed" },
         .{ "POST /api/chats/x/messages HTTP/1.1\r\nHost: {s}\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "403 Forbidden" },
-        .{ "POST /api/chats/x/messages HTTP/1.1\r\nHost: {s}\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n", "413 Payload Too Large" },
+        // What does not say where it comes from is no browser showing a chat page.
+        .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", "403 Forbidden" },
+        .{ "GET /ui/app.js HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", "403 Forbidden" },
+        .{ "POST /api/chats/x/messages HTTP/1.1\r\nHost: {s}\r\nOrigin: http://{s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "403 Forbidden" },
+        // What another site's page asks for carries no Origin when it is an image or a navigation.
+        .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n", "403 Forbidden" },
+        .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: {s}\r\nsec-fetch-site: same-site\r\nConnection: close\r\n\r\n", "403 Forbidden" },
+        .{ "GET /ui/app.js HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n", "403 Forbidden" },
+        .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n", "403 Forbidden" },
+        .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin, cross-site\r\nConnection: close\r\n\r\n", "403 Forbidden" },
+        // A chat page's own requests, and the user opening a chat.
+        .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n", "200 OK" },
+        .{ "GET /ui/app.js HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: none\r\nConnection: close\r\n\r\n", "200 OK" },
+        .{ "GET /ui/app.js HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: script\r\nConnection: close\r\n\r\n", "200 OK" },
+        .{ "GET /page?q=1 HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nConnection: close\r\n\r\n", "200 OK" },
+        // Only a page is shown. A tab or a frame sent anywhere else gets no
+        // document of this origin: not a file, not an answer of the agent's,
+        // and not a refusal either, whoever sent it.
+        .{ "GET /ui/app.js HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nConnection: close\r\n\r\n", "204 No Content" },
+        .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\nConnection: close\r\n\r\n", "204 No Content" },
+        .{ "GET /nowhere HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\nConnection: close\r\n\r\n", "204 No Content" },
+        .{ "GET /nowhere HTTP/1.1\r\nHost: evil.example\r\nsec-fetch-mode: Navigate\r\nConnection: close\r\n\r\n", "204 No Content" },
+        .{ "GET /ui/app.js HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Dest: embed\r\nConnection: close\r\n\r\n", "204 No Content" },
+        .{ "POST /page HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "204 No Content" },
+        .{ "POST /api/chats/x/messages HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: navigate\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx", "204 No Content" },
+        // A page another site sends a tab to is refused, at the page's own address.
+        .{ "GET /page HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nConnection: close\r\n\r\n", "403 Forbidden" },
+        .{ "POST /api/chats/x/messages HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n", "413 Payload Too Large" },
+        // A chunked body is refused unread, whether the request would have
+        // read it or discarded it to keep the connection: this chunk size
+        // overflows std.http's reader once a byte of the chunk has arrived.
+        .{ "POST /api/chats/x/messages HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx", "411 Length Required" },
+        .{ "GET /ui/app.js HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx", "411 Length Required" },
+        .{ "GET /api/chats/x/stream HTTP/1.1\r\nHost: {s}\r\nSec-Fetch-Site: same-origin\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx", "411 Length Required" },
     };
-    for (refused) |case| {
+    for (answers) |case| {
         var text: [512]u8 = undefined;
         const length = std.mem.replacementSize(u8, case[0], "{s}", host);
         _ = std.mem.replace(u8, case[0], "{s}", host, &text);

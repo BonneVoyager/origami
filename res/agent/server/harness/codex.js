@@ -33,9 +33,11 @@ const instructions = [
 // An answer needs the model and web search. The rest of a coding agent — the
 // user's plugins, apps, hooks and memories, image generation, sub-agents —
 // would only lengthen every prompt and start processes for every thread.
+// `view_image` reads a picture from this Mac's disk into the conversation, and
+// the pages an answer is written from must not get to ask for one.
 const disabledFeatures = [
   'plugins', 'apps', 'hooks', 'memories', 'goals', 'image_generation', 'multi_agent', 'shell_tool', 'unified_exec',
-  'computer_use', 'browser_use', 'sleep_tool', 'skill_search', 'tool_suggest',
+  'computer_use', 'browser_use', 'sleep_tool', 'skill_search', 'tool_suggest', 'view_image',
 ];
 const settings = {
   web_search: 'live',
@@ -155,8 +157,15 @@ export function createCodex({ spawn, workspace, client, idle = idleTimeout, log 
       rpc.notify('initialized');
       current.config = { ...settings, ...await withoutServers(rpc) };
     });
-    // A failed handshake is reported by whichever send() awaits it.
-    current.ready.catch(() => {});
+    // A failed handshake is reported by whichever send() awaits it. Nothing can be asked of
+    // this server: the next question starts another, which reads the configuration afresh.
+    current.ready.catch(error => {
+      if (connection !== current) return;
+      connection = null;
+      threads.clear();
+      rpc.close(error);
+      current.stop();
+    });
     // The first turn names its model, so the catalog is read alongside the first thread.
     models(current).catch(() => {});
     return current;
@@ -205,17 +214,27 @@ export function createCodex({ spawn, workspace, client, idle = idleTimeout, log 
     }
   }
 
-  /** The user's MCP servers would start with every thread; none is needed to answer. */
+  /**
+   * The user's MCP servers would start with every thread. None is needed to answer, and an
+   * answer is written from pages of the web, which must not get to use the user's tools. So
+   * every server is turned off, by name and in one table: a dotted key such as
+   * `mcp_servers.a.b.enabled` cannot name the server `a.b`, which Codex accepts. When Codex
+   * does not say which servers it has, no thread is started.
+   */
   async function withoutServers(rpc) {
+    const unknown = detail => new Error(`Codex did not report its configuration, so its MCP servers could not be kept out of this chat${detail ? `: ${detail}` : '.'}`);
+    let result;
     try {
-      const { config } = await rpc.request('config/read', { includeLayers: false });
-      const names = Object.keys(config?.mcp_servers ?? {}).filter(server => /^[\w-]+$/.test(server));
-      return Object.fromEntries(names.map(server => [`mcp_servers.${server}.enabled`, false]));
+      result = await rpc.request('config/read', { includeLayers: false });
     } catch (error) {
       if (!(error instanceof RpcError)) throw error;
-      log('warn', `codex: could not read the configuration: ${error.message}`);
-      return {};
+      throw unknown(error.message);
     }
+    const isTable = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    const servers = isTable(result?.config) ? result.config.mcp_servers ?? {} : null;
+    if (!isTable(servers)) throw unknown('');
+    const names = Object.keys(servers);
+    return names.length ? { mcp_servers: Object.fromEntries(names.map(server => [server, { enabled: false }])) } : {};
   }
 
   function threadSettings(current, wanted) {

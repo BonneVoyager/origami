@@ -4,24 +4,55 @@ const o = @import("objc.zig");
 const a = @import("address.zig");
 const allocator = std.heap.c_allocator;
 extern "c" fn origami_icon_fetch(o.Id, ?*anyopaque, *const fn (?*anyopaque, o.Id) callconv(.c) void) o.Id;
+extern "c" fn origami_web_icons_attach(o.Id) void;
+extern "c" fn origami_web_icon_start(o.Id, ?*anyopaque, *const fn (?*anyopaque, o.Id) callconv(.c) void) void;
 pub const max_entries = 128; // 128 × 32 × 32 × 4 = 512 KiB of cached pixels.
 pub const max_concurrent = 4;
 pub const Result = union(enum) { pending, ready: o.Id };
 const Entry = struct {
     owner: ?*Cache,
     request: o.Id = null,
+    transport: enum { direct, webkit, both } = .direct,
     key: o.Id,
     image: o.Id = null,
     state: enum { queued, loading, ready } = .queued,
     touched: u64 = 0,
     expiry: f64 = std.math.inf(f64),
+    /// Origami may fetch the address itself; see `mayFetch`.
+    anonymous: bool = true,
     fn destroy(self: *Entry) void {
         o.release(self.request);
         o.release(self.key);
         o.release(self.image);
         allocator.destroy(self);
     }
+    fn retire(self: *Entry) void {
+        // In-flight callbacks own their entry until they return.
+        if (self.state == .loading) {
+            self.owner = null;
+            o.send(self.request, "invalidateAndCancel", void, .{});
+        } else self.destroy();
+    }
 };
+/// Whether Origami may itself fetch `icon` as the icon of the page at `page`.
+/// That fetch is not the page's: it carries no word of where it comes from,
+/// no cookies, and none of the rules a page's own requests are held to. A
+/// server on this Mac or its network that trusts what runs here, the agent's
+/// own among them, would take it for the user. So an address there is
+/// fetched only for a page of the same site, which could ask for it anyway.
+pub fn mayFetch(page: o.Id, icon: o.Id) bool {
+    if (!a.local(icon)) return true;
+    const from = a.origin(page) orelse return false;
+    const to = a.origin(icon) orelse return false;
+    return std.mem.eql(u8, o.text(from), o.text(to));
+}
+/// Whether the fetch of the icon first asked for at `asked` may follow a
+/// redirect to `next`: a public address cannot send Origami to a local one.
+export fn origami_icon_may_follow(asked: o.Id, next: o.Id) bool {
+    const scheme = o.text(o.send(next, "scheme", o.Id, .{}));
+    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return false;
+    return mayFetch(asked, next);
+}
 const Page = struct { origin: o.Id, entry: *Entry, touched: u64 };
 pub const Cache = struct {
     // Borrow cached entries: origin hints never keep evicted image pixels alive.
@@ -35,30 +66,43 @@ pub const Cache = struct {
         for (self.pages.items) |page| o.release(page.origin);
         self.pages.deinit(allocator);
         self.pages = .empty;
-        for (self.entries.items) |entry| {
-            // In-flight callbacks own their entry until they return; never retain a Tab/Window.
-            if (entry.state == .loading) {
-                entry.owner = null;
-                o.send(entry.request, "invalidateAndCancel", void, .{});
-            } else entry.destroy();
-        }
+        for (self.entries.items) |entry| entry.retire();
         self.entries.deinit(allocator);
         self.entries = .empty;
         self.active = 0;
     }
+    /// The icon at `url`, for a page that is itself at that address's site.
     pub fn get(self: *Cache, url: o.Id, now: f64) Result {
+        return self.getWithOffer(url, now, null, url);
+    }
+    pub fn attach(self: *Cache, web: o.Id) void {
+        if (self.fetch == origami_icon_fetch) origami_web_icons_attach(web);
+    }
+    /// A WebKit offer is consumed only on a cache miss. The regular queue
+    /// bounds both loaders and coalesces tabs requesting the same icon.
+    ///
+    /// `page` is the page that names `url` as its icon. WebKit fetches an
+    /// offer as that page would; what Origami fetches itself is held to `mayFetch`.
+    pub fn getWithOffer(self: *Cache, url: o.Id, now: f64, offer: o.Id, page: o.Id) Result {
         const scheme = o.text(o.send(url, "scheme", o.Id, .{}));
         if (!std.mem.eql(u8, scheme, "http") and !std.mem.eql(u8, scheme, "https")) return .{ .ready = null };
         self.clock += 1;
         const key = a.absolute(url);
+        var replacing_direct = false;
         for (self.entries.items, 0..) |entry, i| if (std.mem.eql(u8, o.text(entry.key), key)) {
-            if (entry.expiry <= now) {
+            // WebKit may offer a site icon after a slow document triggered
+            // the fallback. Prefer its request to a stalled or failed one.
+            replacing_direct = offer != null and entry.transport == .direct and entry.image == null and entry.expiry > now;
+            if (entry.expiry <= now or replacing_direct) {
                 self.remove(i);
                 break;
             }
             entry.touched = self.clock;
             return if (entry.state == .ready) .{ .ready = entry.image } else .pending;
         };
+        const anonymous = mayFetch(page, url);
+        // Not remembered as a failure: the site the address belongs to may show its own icon.
+        if (offer == null and !anonymous) return .{ .ready = null };
         if (self.entries.items.len == max_entries) {
             var oldest: ?usize = null;
             for (self.entries.items, 0..) |entry, i| if (entry.state == .ready and (oldest == null or entry.touched < self.entries.items[oldest.?].touched)) {
@@ -67,7 +111,14 @@ pub const Cache = struct {
             if (oldest) |i| self.remove(i) else return .{ .ready = null };
         }
         const entry = allocator.create(Entry) catch return .{ .ready = null };
-        entry.* = .{ .owner = self, .key = o.retain(o.string(key)), .touched = self.clock };
+        entry.* = .{
+            .owner = self,
+            .key = o.retain(o.string(key)),
+            .touched = self.clock,
+            .request = o.retain(offer),
+            .transport = if (replacing_direct) .both else if (offer != null) .webkit else .direct,
+            .anonymous = anonymous,
+        };
         self.entries.append(allocator, entry) catch {
             entry.destroy();
             return .{ .ready = null };
@@ -121,7 +172,8 @@ pub const Cache = struct {
                 o.release(self.pages.swapRemove(page_index).origin);
             } else page_index += 1;
         }
-        entry.destroy();
+        if (entry.state == .loading) self.active -= 1;
+        entry.retire();
     }
     fn pump(self: *Cache) void {
         for (self.entries.items) |entry| {
@@ -129,7 +181,11 @@ pub const Cache = struct {
             if (entry.state != .queued) continue;
             entry.state = .loading;
             self.active += 1;
-            entry.request = self.fetch(a.url(o.text(entry.key)), entry, completed);
+            if (entry.request) |offer| {
+                origami_web_icon_start(offer, entry, completed);
+            } else {
+                entry.request = self.fetch(a.url(o.text(entry.key)), entry, completed);
+            }
         }
     }
 };
@@ -140,6 +196,13 @@ fn completed(context: ?*anyopaque, image: o.Id) callconv(.c) void {
         return;
     };
     o.release(entry.request);
+    // A site may only publish one URL. Give the anonymous fetcher a
+    // chance at it before caching a failure, keeping the same queue slot.
+    if (image == null and entry.transport == .webkit and entry.anonymous) {
+        entry.transport = .both;
+        entry.request = self.fetch(a.url(o.text(entry.key)), entry, completed);
+        return;
+    }
     entry.request = null;
     entry.image = o.retain(image);
     entry.state = .ready;
@@ -225,18 +288,81 @@ test "favicon decoding rejects invalid data and retains only a small raster" {
     try std.testing.expect(origami_icon_decode(invalid) == null);
 }
 
-test "favicon decoding accepts a visible mark on a transparent SVG" {
+extern "c" fn origami_test_png(u32, u32) o.Id;
+test "favicon decoding refuses a picture of more pixels than any icon has" {
     const pool = o.pool();
     defer o.release(pool);
+    // Each of these is under a kilobyte. Decoding the last would take two gigabytes.
+    inline for (.{ .{ 64, 64, true }, .{ 2048, 2048, true }, .{ 2049, 2049, false }, .{ 2049, 16, false }, .{ 16, 2049, false }, .{ 45000, 45000, false } }) |case| {
+        const data = origami_test_png(case[0], case[1]);
+        defer o.release(data);
+        try std.testing.expect(data != null and o.send(data, "length", usize, .{}) < 256 * 1024);
+        const image = origami_icon_decode(data);
+        defer o.release(image);
+        try std.testing.expectEqual(case[2], image != null);
+    }
+}
+
+test "Origami fetches an icon at a local address only for a page of that site" {
+    const pool = o.pool();
+    defer o.release(pool);
+    Fake.count = 0;
+    var cache = Cache{ .fetch = Fake.fetch };
+    defer cache.deinit();
+    const now = @import("store.zig").now();
+    // What a server on this Mac answers only to the user, named as an icon.
+    const chat = a.url("http://127.0.0.1:8123/api/chats/0123456789abcdef/stream");
+    inline for (.{ "https://site.example/", "http://localhost:8123/", "http://127.0.0.1:9000/", "about:blank" }) |page| {
+        try std.testing.expect(cache.getWithOffer(chat, now, null, a.url(page)).ready == null);
+    }
+    // Nothing was asked for, and nothing is held against the address.
+    try std.testing.expectEqual(@as(usize, 0), Fake.count);
+    try std.testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+    // A page of that server names what it could ask for itself.
+    try std.testing.expect(cache.getWithOffer(chat, now, null, a.url("http://127.0.0.1:8123/codex/threads/x")) == .pending);
+    try std.testing.expectEqual(@as(usize, 1), Fake.count);
+    completed(Fake.contexts[0], null);
+    // An icon on the internet is fetched for any page.
+    try std.testing.expect(cache.getWithOffer(a.url("https://cdn.example/icon.png"), now, null, a.url("https://site.example/")) == .pending);
+    try std.testing.expectEqual(@as(usize, 2), Fake.count);
+    completed(Fake.contexts[1], null);
+
+    // Nor does a redirect take the fetch from the internet to a local address.
+    const public = a.url("https://cdn.example/icon.png");
+    try std.testing.expect(origami_icon_may_follow(public, a.url("https://static.example/icon.png")));
+    try std.testing.expect(!origami_icon_may_follow(public, chat));
+    try std.testing.expect(!origami_icon_may_follow(public, a.url("http://192.168.1.1/admin")));
+    try std.testing.expect(!origami_icon_may_follow(public, a.url("file:///etc/hosts")));
+    const development = a.url("http://localhost:3000/favicon.ico");
+    try std.testing.expect(origami_icon_may_follow(development, a.url("http://localhost:3000/static/icon.png")));
+    try std.testing.expect(!origami_icon_may_follow(development, a.url("http://localhost:8123/x")));
+}
+
+test "favicon decoding accepts the formats sites serve as icons and no other" {
+    const pool = o.pool();
+    defer o.release(pool);
+    inline for (.{ "png", "ico", "jpg", "gif", "webp" }) |format| {
+        const bytes = @embedFile("fixtures/favicon." ++ format);
+        const image = origami_icon_decode(o.send(o.cls("NSData"), "dataWithBytes:length:", o.Id, .{ bytes.ptr, bytes.len }));
+        defer o.release(image);
+        try std.testing.expect(image != null);
+    }
+    // macOS can draw each of the following, so only Origami's rule refuses them.
+    const png = @embedFile("fixtures/favicon.png");
+    const bitmap = o.send(o.cls("NSBitmapImageRep"), "imageRepWithData:", o.Id, .{o.send(o.cls("NSData"), "dataWithBytes:length:", o.Id, .{ png.ptr, png.len })});
+    for ([_]usize{ 0, 1, 5 }) |format| { // TIFF, BMP, JPEG 2000
+        const data = o.send(bitmap, "representationUsingType:properties:", o.Id, .{ format, o.send(o.cls("NSDictionary"), "dictionary", o.Id, .{}) });
+        try std.testing.expect(o.send(o.cls("NSBitmapImageRep"), "imageRepWithData:", o.Id, .{data}) != null);
+        try std.testing.expect(origami_icon_decode(data) == null);
+    }
     const svg =
-        \\<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
-        \\  <rect width="4" height="4" opacity="0.25" fill="blue"/>
-        \\</svg>
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="blue"/></svg>
     ;
     const data = o.send(o.cls("NSData"), "dataWithBytes:length:", o.Id, .{ svg.ptr, svg.len });
-    const image = origami_icon_decode(data);
-    defer o.release(image);
-    try std.testing.expect(image != null);
+    const drawn = o.send(o.send(o.cls("NSImage"), "alloc", o.Id, .{}), "initWithData:", o.Id, .{data});
+    defer o.release(drawn);
+    try std.testing.expect(drawn != null and o.send(drawn, "isValid", bool, .{}));
+    try std.testing.expect(origami_icon_decode(data) == null);
 }
 
 test "known page origins reuse cached favicons without fetching and stay session scoped" {

@@ -441,6 +441,7 @@ private struct TextNodeView: View {
         let monospaced = store.boolValue(for: node, prop: .monospaced, default: false)
         let selectable = store.boolValue(for: node, prop: .selectable, default: false)
         let lineLimit = store.optionalInt(for: node, prop: .lineLimit).map { Int($0) }
+        let truncatesHead = store.boolValue(for: node, prop: .truncatesHead, default: false)
         let alignment = resolveTextAlignment(store.intValue(for: node, prop: .alignment, default: ReactiveAlignment.leading.rawValue))
 
         let styled = Text(text)
@@ -448,6 +449,7 @@ private struct TextNodeView: View {
             .foregroundStyle(color)
             .multilineTextAlignment(alignment)
             .lineLimit(lineLimit)
+            .truncationMode(truncatesHead ? .head : .tail)
 
         if selectable {
             styled.textSelection(.enabled)

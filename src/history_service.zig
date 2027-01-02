@@ -91,9 +91,9 @@ pub fn query(db: Database, params: o.Id, private: bool) !o.Id {
     const search = try stringBytes(get(params, "query"), max_query_bytes);
     const position = try decodeCursor(get(params, "cursor"), search);
     const rows = if (position) |p|
-        try db.query("SELECT id,url,title,visited_at FROM visits WHERE (visited_at,id)<(?,?) AND origami_matches(?,title,url) ORDER BY visited_at DESC,id DESC LIMIT 101", &.{ .{ .real = p.at }, .{ .integer = p.id }, .{ .text = search } })
+        try db.query("SELECT id,url,title,visited_at FROM visits WHERE (visited_at,id)<(?,?) AND origami_matches(?,title,url) AND NOT origami_is_duck_ai_chat(url) ORDER BY visited_at DESC,id DESC LIMIT 101", &.{ .{ .real = p.at }, .{ .integer = p.id }, .{ .text = search } })
     else
-        try db.query("SELECT id,url,title,visited_at FROM visits WHERE origami_matches(?,title,url) ORDER BY visited_at DESC,id DESC LIMIT 101", &.{.{ .text = search }});
+        try db.query("SELECT id,url,title,visited_at FROM visits WHERE origami_matches(?,title,url) AND NOT origami_is_duck_ai_chat(url) ORDER BY visited_at DESC,id DESC LIMIT 101", &.{.{ .text = search }});
     defer rows.deinit();
     const items = o.send(o.cls("NSMutableArray"), "array", o.Id, .{});
     var last: ?Position = null;
@@ -153,7 +153,7 @@ pub fn delete(db: Database, params: o.Id) !void {
 /// visit provenance. Missing/deleted visits are null; malformed destinations fail.
 pub fn resolve(db: Database, value: o.Id) !?Resolved {
     const id = try parseID(value);
-    const row = try db.query("SELECT url FROM visits WHERE id=?", &.{.{ .integer = id }});
+    const row = try db.query("SELECT url FROM visits WHERE id=? AND NOT origami_is_duck_ai_chat(url)", &.{.{ .integer = id }});
     defer row.deinit();
     if (!try row.next()) return null;
     return .{ .url = try destination(row.text(0)), .id = id };
@@ -189,6 +189,26 @@ fn countItems(result: o.Id) usize {
 }
 fn insertVisit(db: Database, id: i64, url: []const u8, title: []const u8, at: f64) !void {
     try db.execute("INSERT INTO visits(id,url,title,visited_at) VALUES (?,?,?,?)", &.{ .{ .integer = id }, .{ .text = url }, .{ .text = title }, .{ .real = at } });
+}
+
+test "internal history omits older Duck.ai searches before pagination and when opening by ID" {
+    const pool = o.pool();
+    defer o.release(pool);
+    const db = try Database.openEphemeral();
+    defer db.deinit();
+    for (1..102) |id| try insertVisit(db, @intCast(id), "https://duckduckgo.com/?q=ordinary", "Ordinary", @floatFromInt(id));
+    try insertVisit(db, 102, "https://duck.ai/chat?q=private", "Private prompt", 102);
+    try insertVisit(db, 103, "https://duck.ai/", "Private answer", 1.5);
+
+    const first = try query(db, request("", null), false);
+    try std.testing.expectEqual(@as(usize, 100), countItems(first));
+    try std.testing.expectEqual(@as(i64, 101), try itemID(first, 0));
+    const second = try query(db, request("", get(first, "cursor")), false);
+    try std.testing.expectEqual(@as(usize, 1), countItems(second));
+    try std.testing.expectEqual(@as(i64, 1), try itemID(second, 0));
+    try std.testing.expectEqual(@as(usize, 0), countItems(try query(db, request("private", null), true)));
+    try std.testing.expect(try resolve(db, idString(102)) == null);
+    try std.testing.expectEqual(@as(i64, 103), try db.scalar("SELECT count(*) FROM visits", &.{}));
 }
 
 test "internal history keyset reaches all visits through ties insertions and deletions" {
