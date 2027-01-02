@@ -51,6 +51,9 @@ pub const Store = struct {
     db: Database,
     window: o.Id,
     palette: bool = false,
+    // New tabs are materialized from SQLite on the next sync. Keep their
+    // initial chat requests in memory only, even when several open at once.
+    pending_chats: o.Id = null,
     pub fn init(db: Database, existing: o.Id) !Store {
         const id = existing orelse uuid();
         try db.execute("INSERT OR IGNORE INTO windows(id,position) VALUES (?,(SELECT COALESCE(MAX(position),-1)+1 FROM windows))", &.{obj(id)});
@@ -58,7 +61,19 @@ pub const Store = struct {
         return self;
     }
     pub fn deinit(self: *Store) void {
+        self.clearPendingChats();
         o.release(self.window);
+    }
+    pub fn clearPendingChats(self: *Store) void {
+        o.release(self.pending_chats);
+        self.pending_chats = null;
+    }
+    /// Transfer the initial request once. A restored tab never has one.
+    pub fn takePendingChat(self: Store, id: o.Id) o.Id {
+        const url = o.send(self.pending_chats, "objectForKey:", o.Id, .{id}) orelse return null;
+        _ = o.retain(url);
+        o.send(self.pending_chats, "removeObjectForKey:", void, .{id});
+        return url;
     }
     pub fn selected(self: Store) !o.Id {
         return self.db.string("SELECT selected_tab_id FROM windows WHERE id=?", &.{obj(self.window)});
@@ -98,11 +113,16 @@ pub const Store = struct {
             try self.db.execute("UPDATE tabs SET position=position+1 WHERE window_id=? AND position>=?", &.{ obj(self.window), .{ .integer = next } });
             break :position next;
         } else try self.db.scalar("SELECT COALESCE(MAX(position),-1)+1 FROM tabs WHERE window_id=?", &.{obj(self.window)});
-        try self.db.execute("INSERT INTO tabs(id,window_id,position,kind,url,title,source_tab_id) VALUES (?,?,?,?,?,?,?)", &.{ obj(id), obj(self.window), .{ .integer = position }, t(@tagName(kind)), if (url == null) .null else t(a.absolute(url)), t(kind.title()), obj(source) });
+        const chat = url != null and a.isDuckAIChat(a.absolute(url));
+        try self.db.execute("INSERT INTO tabs(id,window_id,position,kind,url,title,source_tab_id) VALUES (?,?,?,?,?,?,?)", &.{ obj(id), obj(self.window), .{ .integer = position }, t(@tagName(kind)), if (url == null or chat) .null else t(a.absolute(url)), t(kind.title()), obj(source) });
         // A tab opened from inside a folded trail unfolds it, so the new tab shows.
         if (source != null) try self.db.execute("UPDATE tabs SET collapsed=0 WHERE id=?", &.{obj(source)});
         if (select_tab or try self.selected() == null) try self.selectRow(id);
         try self.db.exec("COMMIT");
+        if (chat) {
+            if (self.pending_chats == null) self.pending_chats = o.new("NSMutableDictionary");
+            o.send(self.pending_chats, "setObject:forKey:", void, .{ url, id });
+        }
         if (select_tab) {
             self.palette = kind == .web and url == null;
         }
@@ -165,6 +185,7 @@ pub const Store = struct {
         try self.db.exec("DELETE FROM closed_tabs WHERE sequence NOT IN (SELECT sequence FROM closed_tabs ORDER BY sequence DESC LIMIT 20)");
         try self.selectAfterRemoval(id, preferred);
         try self.db.exec("COMMIT");
+        o.send(self.pending_chats, "removeObjectForKey:", void, .{id});
         self.palette = false;
         if (try self.count() == 0) {
             _ = try self.add(.web, null, true);
@@ -390,8 +411,18 @@ pub const Store = struct {
         const new = !std.mem.eql(u8, o.text(kind), "web");
         self.palette = false;
         if (new) return self.add(.web, url, true);
-        try self.db.execute("UPDATE tabs SET url=? WHERE id=?", &.{ t(a.absolute(url)), obj(selected_id) });
+        try self.savePage(selected_id, url, null);
         return selected_id;
+    }
+    /// Closed tabs and windows copy these columns. Strip chats before
+    /// binding anything to SQLite, including during provisional loads.
+    pub fn savePage(self: Store, id: o.Id, url: o.Id, title: o.Id) !void {
+        const raw = a.absolute(url);
+        if (a.isDuckAIChat(raw)) {
+            try self.db.execute("UPDATE tabs SET url=NULL,title=? WHERE id=?", &.{ t(Kind.web.title()), obj(id) });
+        } else {
+            try self.db.execute("UPDATE tabs SET url=?,title=COALESCE(?,title) WHERE id=?", &.{ t(raw), obj(title), obj(id) });
+        }
     }
     /// The most bookmarks, tabs, history and commands one search returns.
     pub const search_matches = 14;
@@ -424,18 +455,21 @@ pub fn takeVisitSource(db: Database, tab: o.Id, fallback: ?i64) !?i64 {
     try db.execute("DELETE FROM pending_visit_sources WHERE tab_id=?", &.{obj(tab)});
     return source;
 }
-pub fn recordVisit(db: Database, url: o.Id, title: []const u8, at: f64, aliases: []const o.Id, tab: o.Id, source: ?i64) !?i64 {
+fn historyAddress(url: o.Id) ?[]const u8 {
     const scheme = o.text(o.send(url, "scheme", o.Id, .{}));
     if (!std.mem.eql(u8, scheme, "http") and !std.mem.eql(u8, scheme, "https") and !std.mem.eql(u8, scheme, "file")) return null;
+    const raw = a.absolute(url);
+    return if (a.isDuckAIChat(raw)) null else raw;
+}
+pub fn recordVisit(db: Database, url: o.Id, title: []const u8, at: f64, aliases: []const o.Id, tab: o.Id, source: ?i64) !?i64 {
+    const u = historyAddress(url) orelse return null;
     try db.exec("BEGIN IMMEDIATE");
     errdefer db.exec("ROLLBACK") catch {};
-    const u = a.absolute(url);
     try db.execute("INSERT INTO visits(url,title,visited_at,tab_id,source_visit_id) VALUES (?,?,?,?,(SELECT id FROM visits WHERE id=?))", &.{ t(u), t(if (title.len == 0) u else title), .{ .real = at }, obj(tab), if (source) |id| .{ .integer = id } else .null });
     const id = db.lastID();
     for (aliases) |alias| {
-        const s = o.text(o.send(alias, "scheme", o.Id, .{}));
-        if (!std.mem.eql(u8, s, "http") and !std.mem.eql(u8, s, "https") and !std.mem.eql(u8, s, "file")) continue;
-        if (!std.mem.eql(u8, u, a.absolute(alias))) try db.execute("INSERT OR IGNORE INTO visit_links(visit_id,url) VALUES (?,?)", &.{ .{ .integer = id }, t(a.absolute(alias)) });
+        const link = historyAddress(alias) orelse continue;
+        if (!std.mem.eql(u8, u, link)) try db.execute("INSERT OR IGNORE INTO visit_links(visit_id,url) VALUES (?,?)", &.{ .{ .integer = id }, t(link) });
     }
     try db.exec("COMMIT");
     return id;
@@ -446,7 +480,7 @@ pub fn recordVisitEvent(db: Database, session: []const u8, visit: i64, timestamp
 }
 
 pub fn history(db: Database, query: []const u8, limit: i64, offset: i64) !sql.Query {
-    return db.query("SELECT id,url,title,visited_at FROM visits WHERE origami_matches(?,title,url) ORDER BY visited_at DESC,id DESC LIMIT ? OFFSET ?", &.{ t(query), .{ .integer = @max(1, limit) }, .{ .integer = @max(0, offset) } });
+    return db.query("SELECT id,url,title,visited_at FROM visits WHERE origami_matches(?,title,url) AND NOT origami_is_duck_ai_chat(url) ORDER BY visited_at DESC,id DESC LIMIT ? OFFSET ?", &.{ t(query), .{ .integer = @max(1, limit) }, .{ .integer = @max(0, offset) } });
 }
 pub fn clampZoom(value: f64) f64 {
     return if (std.math.isFinite(value)) @round(@min(3, @max(0.5, value)) * 100) / 100 else 1;
@@ -922,6 +956,83 @@ test "attachment projection pins selected and expires idle pages with ten-view l
     try std.testing.expect(boundary.isNull(1));
     try std.testing.expect(!try boundary.next());
 }
+test "Duck.ai requests reach new tabs once and restore as blank tabs" {
+    const pool = o.pool();
+    defer o.release(pool);
+    const db = try Database.openEphemeral();
+    defer db.deinit();
+    var store = try Store.init(db, null);
+    defer store.deinit();
+    const first = omnibox.Engine.duckai.target().url(o.string("secret1"));
+    const second = omnibox.Engine.duckai.target().url(o.string("secret2"));
+    const normal = a.url("https://duckduckgo.com/?q=ordinary");
+    // Fail even an intermediate write of the prompt or title.
+    try db.exec(
+        \\CREATE TEMP TRIGGER no_chat_insert BEFORE INSERT ON tabs WHEN NEW.url LIKE '%secret%' OR NEW.title LIKE '%secret%' BEGIN SELECT RAISE(ABORT,'chat insert'); END;
+        \\CREATE TEMP TRIGGER no_chat_update BEFORE UPDATE ON tabs WHEN NEW.url LIKE '%secret%' OR NEW.title LIKE '%secret%' BEGIN SELECT RAISE(ABORT,'chat update'); END;
+    );
+    const selected_id = try store.add(.web, first, true);
+    const background_id = try store.addFrom(selected_id, second, false);
+    const background_request = store.takePendingChat(background_id);
+    defer o.release(background_request);
+    const selected_request = store.takePendingChat(selected_id);
+    defer o.release(selected_request);
+    try std.testing.expectEqualStrings(a.absolute(first), a.absolute(selected_request));
+    try std.testing.expectEqualStrings(a.absolute(second), a.absolute(background_request));
+    try std.testing.expect(store.takePendingChat(selected_id) == null);
+    try store.savePage(background_id, a.url("https://duck.ai/chat#thread"), o.string("secret2"));
+    _ = try store.navigate(normal);
+    try store.savePage(selected_id, normal, o.string("Ordinary"));
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM tabs WHERE url=? AND title='Ordinary'", &.{t(a.absolute(normal))}));
+    _ = try store.navigate(first);
+    try std.testing.expectEqual(@as(i64, 2), try db.scalar("SELECT count(*) FROM tabs WHERE url IS NULL AND title='New Tab'", &.{}));
+    const matches = try store.search("secret");
+    defer matches.deinit();
+    while (try matches.next()) try std.testing.expect(!std.mem.eql(u8, matches.text(4), "tab"));
+
+    try store.close(background_id);
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM closed_tabs WHERE url IS NULL AND title='New Tab'", &.{}));
+    const reopened = try store.reopen();
+    try std.testing.expect(reopened != null and store.takePendingChat(reopened) == null);
+    try std.testing.expect(try store.snapshotWindow());
+    try std.testing.expectEqual(@as(i64, 2), try db.scalar("SELECT count(*) FROM closed_window_tabs WHERE url IS NULL AND title='New Tab'", &.{}));
+    const restored = (try Store.restoreWindow(db)).?;
+    defer o.release(restored);
+    try std.testing.expectEqual(@as(i64, 2), try db.scalar("SELECT count(*) FROM tabs WHERE url IS NULL AND title='New Tab'", &.{}));
+}
+
+test "Duck.ai prompts stay out of new visits, aliases and old history suggestions" {
+    const pool = o.pool();
+    defer o.release(pool);
+    const db = try Database.openEphemeral();
+    defer db.deinit();
+    var store = try Store.init(db, null);
+    defer store.deinit();
+    const chat = omnibox.Engine.duckai.target().url(o.string("private question"));
+    try std.testing.expect(try record(db, chat, "Private question", 1, &.{}) == null);
+    const search_url = omnibox.Engine.duckduckgo.target().url(o.string("ordinary"));
+    try std.testing.expect(try record(db, search_url, "Ordinary", 2, &.{chat}) != null);
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM visits", &.{}));
+    try std.testing.expectEqual(@as(i64, 0), try db.scalar("SELECT count(*) FROM visit_links", &.{}));
+
+    // Both sides of the palette's 256-visit cutoff can contain older chats.
+    try db.exec(
+        \\INSERT INTO visits(url,title,visited_at) VALUES('https://duck.ai/chat?q=private','Private question',1);
+        \\WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i<300)
+        \\INSERT INTO visits(url,title,visited_at) SELECT 'https://history.test/'||i,'Other',i FROM n;
+        \\INSERT INTO visits(url,title,visited_at) VALUES('https://duck.ai/chat#reply','Private answer',301);
+    );
+    const matches = try store.search("private");
+    defer matches.deinit();
+    while (try matches.next()) try std.testing.expect(!std.mem.eql(u8, matches.text(4), "history"));
+    const recent = try store.search("");
+    defer recent.deinit();
+    while (try recent.next()) try std.testing.expect(!a.isDuckAIChat(recent.text(5)));
+    const rows = try history(db, "private", 100, 0);
+    defer rows.deinit();
+    try std.testing.expect(!try rows.next());
+}
+
 test "history ordering literal search aliases deletion and zoom persistence" {
     const p = o.pool();
     defer o.release(p);

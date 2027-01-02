@@ -139,10 +139,20 @@ pub fn responsePolicy(_: Id, _: o.Sel, web: Id, response: Id, handler: Id) callc
     const attachment = std.ascii.eqlIgnoreCase(std.mem.trim(u8, parts.first(), " \t"), "attachment");
     origami_policy(handler, if (can_show and !attachment) 1 else 2);
 }
+/// WebKit can still report the last document's title when the URL changes.
+/// A chat title must never follow the tab into another page's saved state.
+fn documentTitle(tab: *Tab, url: Id) Id {
+    const title = send(tab.web, "title", Id, .{});
+    if (tab.title_from_chat and eq(tab.title, title)) return null;
+    if (o.text(title).len != 0) return title;
+    // An untitled destination should also drop the old question in the tab strip.
+    if (tab.title_from_chat and !a.isDuckAIChat(a.absolute(url))) return send(url, "absoluteString", Id, .{});
+    return null;
+}
 fn commitVisit(w: *Window, tab: *Tab) !void {
     // The visit is to the page that arrived, not to one that may be loading next.
     const url = send(tab.web, "_committedURL", Id, .{}) orelse send(tab.web, "URL", Id, .{});
-    const title = send(tab.web, "title", Id, .{});
+    const title = documentTitle(tab, url);
     // An agent chat commits under a provisional address, which stops working when Origami quits.
     const visit = if (agent.owns(url)) null else try model.recordVisit(w.store.db, url, o.text(title), model.now(), &.{}, tab.id, tab.navigation_source);
     tab.visit = visit;
@@ -155,9 +165,6 @@ fn commitVisit(w: *Window, tab: *Tab) !void {
 pub fn didCommit(_: Id, _: o.Sel, web: Id, navigation: Id) callconv(.c) void {
     const found = forWeb(web) orelse return;
     found.tab.page_opened = false;
-    // Once a page has arrived, the address the user typed is behind the tab.
-    // Origami's error page for it is no arrival: reloading it asks again.
-    if (found.tab.assumed != null and send(web, "_unreachableURL", Id, .{}) == null) found.tab.assume(null);
     if (navigation != found.tab.navigation) return;
     found.tab.awaiting_response = false;
     if (found.tab.navigation_recorded) return;
@@ -170,7 +177,7 @@ pub fn didFailNavigation(_: Id, _: o.Sel, web: Id, navigation: Id, failure: Id) 
     if (navigation != found.tab.navigation) return;
     // A navigation whose response was lost ends here; its recovery carries on.
     if (found.tab.recovery != null and navigation != found.tab.recovery) return;
-    if (found.tab.kind == .web and web_host.showFailure(web, failure, web_host.unencryptedAlternative(found.tab.assumed, failure))) return;
+    if (found.tab.kind == .web and web_host.showFailure(web, failure)) return;
     found.tab.awaiting_response = false;
     if (send(web, "_committedURL", Id, .{}) != null) origami_page_presented(web, navigation);
     found.tab.navigation_pending = false;
@@ -328,29 +335,37 @@ fn shownURL(tab: *Tab) Id {
 }
 pub fn updateMetadata(w: *Window, tab: *Tab) !void {
     const url = shownURL(tab);
-    const title = send(tab.web, "title", Id, .{});
     if (url == null) return;
+    const committed = eq(url, send(tab.web, "_committedURL", Id, .{}));
+    const title = if (committed) documentTitle(tab, url) else null;
     const text = str(a.absolute(url));
     const url_changed = !eq(tab.url, text);
     const was_empty = o.text(tab.url).len == 0;
-    const title_changed = o.text(title).len > 0 and !eq(tab.title, title);
+    const title_changed = title != null and !eq(tab.title, title);
     if (!url_changed and !title_changed) return;
-    const next_title = if (title_changed) title else tab.title;
     // URL KVO can arrive before didStart marks a new load pending. Only the
     // committed document may update an existing visit during that interval.
-    const update_visit = !tab.navigation_pending and eq(url, send(tab.web, "_committedURL", Id, .{}));
+    const update_visit = tab.visit != null and !tab.navigation_pending and committed;
+    // replaceState can switch a DuckDuckGo results page to chat without a
+    // new visit. Keep the original result intact and stop tracking its tab.
+    const chat = a.isDuckAIChat(o.text(text));
+    const entered_chat = update_visit and chat;
     // Commit tab and history together before updating the cached state. A failed
     // write must remain eligible for the next callback, even if values repeat.
     const db = w.store.db;
     try db.exec("BEGIN IMMEDIATE");
     errdefer db.exec("ROLLBACK") catch {};
-    try db.execute("UPDATE tabs SET url=?,title=? WHERE id=?", &.{ value(text), value(next_title), value(tab.id) });
-    if (update_visit) if (tab.visit) |id| {
-        try db.execute("UPDATE visits SET title=? WHERE id=? AND title IS NOT ?", &.{ value(next_title), .{ .integer = id }, value(next_title) });
+    try w.store.savePage(tab.id, url, title);
+    if (update_visit and !entered_chat) {
+        const id = tab.visit.?;
+        if (title != null) try db.execute("UPDATE visits SET title=? WHERE id=? AND title IS NOT ?", &.{ value(title), .{ .integer = id }, value(title) });
         if (url_changed) try db.execute("UPDATE visits SET url=? WHERE id=? AND url IS NOT ?", &.{ value(text), .{ .integer = id }, value(text) });
-    };
+    }
     try db.exec("COMMIT");
-    if (update_visit and tab.visit != null) notifyInternal(.history, db);
+    if (entered_chat) {
+        tab.visit = null;
+        reconcileActivity(.navigation, false);
+    } else if (update_visit) notifyInternal(.history, db);
     if (url_changed) w.navigationIcon(tab, url);
     // A chat page that gives way to another page, even another chat, is over;
     // one that renames itself to its thread is not, which the realm can tell.
@@ -360,6 +375,7 @@ pub fn updateMetadata(w: *Window, tab: *Tab) !void {
     if (title_changed) {
         o.release(tab.title);
         tab.title = o.retain(title);
+        tab.title_from_chat = chat;
     }
     w.updateTabMetadata(tab);
     // WebKit-created pages can begin navigating without going through load().

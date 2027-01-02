@@ -1,5 +1,6 @@
 //! SQLite owns filtering/ordering; cached query state and Unicode matching are Zig.
 const std = @import("std");
+const address = @import("address.zig");
 const Matcher = @import("search.zig").Matcher;
 const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.c_allocator;
 const Context = opaque {};
@@ -17,6 +18,12 @@ pub var test_destructions: usize = 0;
 pub var test_calls: usize = 0;
 pub fn register(connection: *anyopaque) !void {
     if (sqlite3_create_function_v2(connection, "origami_matches", 3, 1 | 0x800, null, match, null, null, null) != 0) return error.SQLite;
+    if (sqlite3_create_function_v2(connection, "origami_is_duck_ai_chat", 1, 1 | 0x800, null, isDuckAIChat, null, null, null) != 0) return error.SQLite;
+}
+/// Older profiles may already contain chat visits. Apply the same rule as
+/// new visits before pagination, without deleting the user's saved data.
+fn isDuckAIChat(context: ?*Context, _: c_int, args: [*]?*Value) callconv(.c) void {
+    sqlite3_result_int(context, @intFromBool(address.isDuckAIChat(bytes(args[0]))));
 }
 fn bytes(value: ?*Value) []const u8 {
     const data = sqlite3_value_text(value) orelse return "";

@@ -4218,9 +4218,9 @@ test "OAuth failure pages preserve error addresses without replacing canceled na
     const w = try makeWindow(null, a.url("about:blank"));
     const tab = w.selected().?;
     try waitForPath(tab.web, "");
-    try std.testing.expect(!web_host.showFailure(tab.web, null, null));
+    try std.testing.expect(!web_host.showFailure(tab.web, null));
     const missing_url = send(o.cls("NSError"), "errorWithDomain:code:userInfo:", Id, .{ str("NSURLErrorDomain"), @as(isize, -1004), @as(Id, null) });
-    try std.testing.expect(!web_host.showFailure(tab.web, missing_url, null));
+    try std.testing.expect(!web_host.showFailure(tab.web, missing_url));
     const info = j.object();
     j.set(info, "NSErrorFailingURLStringKey", str("http://127.0.0.1:4455/callback?state=abc&iss=https%3A%2F%2Fadex.page&code=fixture"));
     j.set(info, "NSLocalizedDescription", str("Connection failed <script>window.injected=true</script> & closed."));
@@ -4230,10 +4230,10 @@ test "OAuth failure pages preserve error addresses without replacing canceled na
         .{ .domain = "WebKitErrorDomain", .code = 204 },
     }) |ignored| {
         const failure = send(o.cls("NSError"), "errorWithDomain:code:userInfo:", Id, .{ str(ignored.domain), ignored.code, info });
-        try std.testing.expect(!web_host.showFailure(tab.web, failure, null));
+        try std.testing.expect(!web_host.showFailure(tab.web, failure));
     }
     const failure = send(o.cls("NSError"), "errorWithDomain:code:userInfo:", Id, .{ str("NSURLErrorDomain"), @as(isize, -1004), info });
-    try std.testing.expect(web_host.showFailure(tab.web, failure, null));
+    try std.testing.expect(web_host.showFailure(tab.web, failure));
     try testWaitScript(tab.web, "document.title === 'Unable to open this page' && document.readyState === 'complete'");
     try std.testing.expectEqualStrings("http://127.0.0.1:4455/callback?state=abc&iss=https%3A%2F%2Fadex.page&code=fixture", o.text(tab.url));
     try testWaitScript(tab.web, "!window.injected && !document.querySelector('script') && document.querySelector('p').textContent === 'Connection failed <script>window.injected=true</script> & closed.'");
@@ -6833,10 +6833,11 @@ test "AppKit visit events native activation idle navigation origins and private 
 test "AppKit upgrade restores saved tabs and can open legacy history" {
     const pool = o.pool();
     defer o.release(pool);
-    try prepareTestApplication();
-    defer finishTestApplication();
+    // Keep the profile directory until the app has closed its history database.
     const files = try TestFiles.init();
     defer files.deinit();
+    try prepareTestApplication();
+    defer finishTestApplication();
     const profile_url = send(files.directory, "URLByAppendingPathComponent:", Id, .{str("upgrade.sqlite")});
     const path = std.mem.span(send(send(profile_url, "path", Id, .{}), "UTF8String", [*:0]const u8, .{}));
     try sql.testVersionSevenProfile(path);
@@ -7402,6 +7403,72 @@ test "agent search asks a chat website in regular and private windows" {
     try testTypeText(w, "!g red pandas");
     try std.testing.expectEqualStrings("Search Google", w.palette_ui.?.primaryTitle());
     try std.testing.expectEqualStrings("https://www.google.com/search?q=red%20pandas", o.text(w.results.items[0].address));
+}
+test "Duck.ai agent searches and chat navigation stay out of history between ordinary searches" {
+    const pool = o.pool();
+    defer o.release(pool);
+    try prepareTestApplication();
+    defer finishTestApplication();
+    // WebKit loads local HTML. Stub Origami's separate favicon requests too.
+    const fetch = app.icon_cache.fetch;
+    defer app.icon_cache.fetch = fetch;
+    app.icon_cache.fetch = struct {
+        fn offline(_: Id, context: ?*anyopaque, done: *const fn (?*anyopaque, Id) callconv(.c) void) callconv(.c) Id {
+            done(context, null);
+            return null;
+        }
+    }.offline;
+    try app.database.?.setSetting("search.agent", "duckai");
+    const w = try makeWindow(null, a.url("about:blank"));
+    const tab = w.selected().?;
+    const db = w.store.db;
+    const before = "https://duckduckgo.com/?q=before";
+    const after = "https://duckduckgo.com/?q=after";
+    _ = send(tab.web, "loadHTMLString:baseURL:", Id, .{ str("<title>Before</title>"), a.url(before) });
+    const first = try waitForVisit(tab, null);
+    try testWaitScript(tab.web, "document.title === 'Before'");
+
+    _ = send(tab.web, "loadHTMLString:baseURL:", Id, .{ str("<title>Private question</title>"), w.askAgent("private question") });
+    try waitForPath(tab.web, "/chat");
+    try std.testing.expect(tab.visit == null);
+    o.release(try testJavaScript(tab.web, "history.replaceState({}, '', '/chat'); history.pushState({}, '', '/chat#thread'); document.title = 'Private answer'; true"));
+    const deadline = model.now() + 8;
+    while ((!eqText(tab.url, "https://duck.ai/chat#thread") or !eqText(tab.title, "Private answer")) and model.now() < deadline) pump();
+    try std.testing.expectEqualStrings("https://duck.ai/chat#thread", o.text(tab.url));
+    try std.testing.expectEqualStrings("Private answer", o.text(tab.title));
+    try std.testing.expect(tab.visit == null);
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM tabs WHERE id=? AND url IS NULL AND title='New Tab'", &.{value(tab.id)}));
+
+    // The following document has no title at first. The last chat title
+    // must not be copied to the ordinary tab or its visit in the meantime.
+    _ = send(tab.web, "loadHTMLString:baseURL:", Id, .{ str("<p>Ordinary result</p>"), a.url(after) });
+    const last = try waitForVisit(tab, first);
+    try testWaitScript(tab.web, "document.readyState === 'complete' && document.title === ''");
+    try std.testing.expectEqualStrings(after, o.text(tab.title));
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM tabs WHERE url=? AND title NOT LIKE 'Private%'", &.{.{ .text = after }}));
+    try std.testing.expectEqual(@as(i64, 0), try db.scalar("SELECT count(*) FROM visits WHERE title LIKE 'Private%'", &.{}));
+    o.release(try testJavaScript(tab.web, "document.title = 'After'; true"));
+    const finished = model.now() + 8;
+    while (!eqText(tab.title, "After") and model.now() < finished) pump();
+    try std.testing.expectEqualStrings("After", o.text(tab.title));
+
+    // A results page can also switch to chat without a fresh page load.
+    o.release(try testJavaScript(tab.web, "history.replaceState({}, '', '/?ia=chat&q=private'); document.title = 'Chat question'; true"));
+    const switched = model.now() + 8;
+    while ((tab.visit != null or !eqText(tab.title, "Chat question")) and model.now() < switched) pump();
+    try std.testing.expect(tab.visit == null);
+    try std.testing.expectEqualStrings("Chat question", o.text(tab.title));
+    try std.testing.expectEqual(@as(i64, 2), try db.scalar("SELECT count(*) FROM visits", &.{}));
+    try std.testing.expectEqualStrings(before, o.text(try db.string("SELECT url FROM visits WHERE id=?", &.{.{ .integer = first }})));
+    try std.testing.expectEqualStrings("Before", o.text(try db.string("SELECT title FROM visits WHERE id=?", &.{.{ .integer = first }})));
+    try std.testing.expectEqualStrings(after, o.text(try db.string("SELECT url FROM visits WHERE id=?", &.{.{ .integer = last }})));
+    try std.testing.expectEqualStrings("After", o.text(try db.string("SELECT title FROM visits WHERE id=?", &.{.{ .integer = last }})));
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM tabs WHERE id=? AND url IS NULL AND title='New Tab'", &.{value(tab.id)}));
+    try w.store.close(tab.id);
+    try w.sync();
+    try perform(w, .reopen_tab);
+    try std.testing.expect(w.showingStartPage());
+    try std.testing.expectEqualStrings("New Tab", o.text(w.selected().?.title));
 }
 test "agent server answers a request whose header name is not text" {
     const pool = o.pool();
@@ -8574,7 +8641,7 @@ test "a popup window shows the end of its site's name however long the address" 
     try std.testing.expect(origami_test_desktop_isolated());
 }
 
-test "an address typed without a scheme is offered over HTTP when HTTPS fails for it" {
+test "HTTPS failures keep the typed address and never offer HTTP" {
     const pool = o.pool();
     defer o.release(pool);
     try prepareTestApplication();
@@ -8584,63 +8651,27 @@ test "an address typed without a scheme is offered over HTTP when HTTPS fails fo
     try std.testing.expect(server != null);
     defer origami_test_private_server_stop(server);
 
-    // What failed, and how, decides whether HTTP is worth offering.
-    const Failure = struct {
-        fn make(code: isize, address: []const u8) Id {
-            const info = j.object();
-            j.set(info, "NSErrorFailingURLStringKey", str(address));
-            return send(o.cls("NSError"), "errorWithDomain:code:userInfo:", Id, .{ str("NSURLErrorDomain"), code, info });
-        }
-    };
-    const typed = a.url("https://example.com:8443/a?x=1");
-    for ([_]isize{ -1001, -1004, -1005, -1200, -1202 }) |code| {
-        try std.testing.expectEqualStrings("http://example.com:8443/a?x=1", a.absolute(web_host.unencryptedAlternative(typed, Failure.make(code, "https://EXAMPLE.com:8443/a?x=1"))));
-    }
-    // WebKit spells the address it reports in its own way.
-    try std.testing.expectEqualStrings("http://example.com", a.absolute(web_host.unencryptedAlternative(a.url("https://example.com"), Failure.make(-1004, "https://example.com/"))));
-    try std.testing.expectEqualStrings("http://example.com:443/", a.absolute(web_host.unencryptedAlternative(a.url("https://example.com:443/"), Failure.make(-1004, "https://example.com/"))));
-    // A site that cannot be found, a Mac that is offline and a stopped load would fare no better over HTTP.
-    for ([_]isize{ -1003, -1009, -999, -1206 }) |code| try std.testing.expect(web_host.unencryptedAlternative(typed, Failure.make(code, "https://example.com:8443/a?x=1")) == null);
-    // Another address failing, such as one the site redirected to, is not the one the user typed.
-    for ([_][]const u8{ "https://www.example.com:8443/a?x=1", "https://example.com:8443/b?x=1", "https://example.com:8443/a?x=2", "https://example.com/a?x=1", "http://example.com:8443/a?x=1" }) |other| {
-        try std.testing.expect(web_host.unencryptedAlternative(typed, Failure.make(-1004, other)) == null);
-    }
-    try std.testing.expect(web_host.unencryptedAlternative(null, Failure.make(-1004, "https://example.com:8443/a?x=1")) == null);
-    try std.testing.expect(web_host.unencryptedAlternative(typed, null) == null);
-
-    // Typed text without a scheme gets "https://", and its row remembers that it was Origami's choice.
     const w = try makeWindow(null, null);
     defer closeWindow(w);
-    for ([_]struct { text: []const u8, address: []const u8, assumed: bool }{
-        .{ .text = "example.com", .address = "https://example.com", .assumed = true },
-        .{ .text = "https://example.com", .address = "https://example.com", .assumed = false },
-        .{ .text = "http://example.com", .address = "http://example.com", .assumed = false },
-    }) |case| {
-        ui.native.textField(w.input).setText(case.text);
-        try w.search();
-        try std.testing.expectEqualStrings(case.address, o.text(w.results.items[0].address));
-        try std.testing.expectEqual(case.assumed, w.results.items[0].assumed);
-    }
+    ui.native.textField(w.input).setText("example.com/one?x=1");
+    try w.search();
+    try std.testing.expectEqualStrings("https://example.com/one?x=1", o.text(w.results.items[0].address));
 
-    // The test server speaks only HTTP, so HTTPS to it fails as it does for an
-    // old site. Stand in for the typing: such a row, at the server's address.
+    // Keep the result of typing a bare host, but point it at our HTTP-only
+    // loopback fixture so WebKit gets a real TLS failure without going online.
     var secure_buffer: [64]u8 = undefined;
-    const secure = try std.fmt.bufPrint(&secure_buffer, "https://127.0.0.1:{d}/one", .{port});
-    var plain_buffer: [64]u8 = undefined;
-    const plain = try std.fmt.bufPrint(&plain_buffer, "http://127.0.0.1:{d}/one", .{port});
-    var script: [256]u8 = undefined;
-    const offered = try std.fmt.bufPrint(&script, "document.title === 'Unable to open this page' && document.readyState === 'complete' && !window.seen && document.querySelector('#unencrypted a').href === '{s}'", .{plain});
-    for (w.results.items) |r| r.deinit();
-    w.results.clearRetainingCapacity();
-    try w.webSuggestion(0, "typed", a.url(secure), null);
-    w.results.items[0].assumed = true;
+    const secure = try std.fmt.bufPrint(&secure_buffer, "https://127.0.0.1:{d}/one?x=1", .{port});
+    o.release(w.results.items[0].address);
+    w.results.items[0].address = o.retain(str(secure));
     w.selection = 0;
     try w.activateResult(0);
     const tab = w.selected().?;
-    try std.testing.expectEqualStrings(secure, a.absolute(tab.assumed));
-    // Nothing loads over HTTP by itself: the error page asks.
-    try testWaitScript(tab.web, offered);
+    const failed = "document.title === 'Unable to open this page' && document.readyState === 'complete' && !window.seen";
+    try testWaitScript(tab.web, failed);
     try std.testing.expectEqualStrings(secure, o.text(tab.url));
+    const links = try testJavaScript(tab.web, "document.links.length");
+    defer o.release(links);
+    try std.testing.expectEqual(@as(isize, 0), send(links, "integerValue", isize, .{}));
     const toolbar = w.sidebar_toolbar.?;
     try std.testing.expectEqualStrings("Not loaded", toolbar.note.text());
     try std.testing.expect(!send(ui.native.id(toolbar.glyph), "isHidden", bool, .{}) and !send(ui.native.id(toolbar.bar), "warned", bool, .{}));
@@ -8650,25 +8681,36 @@ test "an address typed without a scheme is offered over HTTP when HTTPS fails fo
         var file: [4096]u8 = undefined;
         try snapshot(w, try std.fmt.bufPrint(&file, "{s}.not-loaded.png", .{std.mem.span(path)}));
     }
-    // The error page is no arrival: reloading it fails and asks again.
+    // Reload must retry HTTPS, with no links out to a plaintext copy.
     o.release(try testJavaScript(tab.web, "window.seen = true; 1"));
     try perform(w, .reload);
-    try testWaitScript(tab.web, offered);
-    try std.testing.expect(tab.assumed != null);
-    // The link is the answer. The page arrives over HTTP, and the question is behind the tab.
-    o.release(try testJavaScript(tab.web, "document.querySelector('#unencrypted a').click(); 1"));
-    try testWaitScript(tab.web, "location.protocol === 'http:' && document.readyState === 'complete' && !document.querySelector('#unencrypted')");
-    const arrived = model.now() + 8;
-    while ((tab.assumed != null or !eqText(tab.url, plain)) and model.now() < arrived) pump();
-    try std.testing.expect(tab.assumed == null);
+    try testWaitScript(tab.web, failed ++ " && document.links.length === 0");
+    try std.testing.expectEqualStrings(secure, o.text(tab.url));
+
+    // Timeouts, refused or lost connections, and certificate errors get the
+    // same error page. Each failure must replace the previous document.
+    const info = j.object();
+    j.set(info, "NSErrorFailingURLStringKey", str(secure));
+    for ([_]isize{ -1001, -1004, -1005, -1200, -1201, -1202, -1203, -1204 }) |code| {
+        o.release(try testJavaScript(tab.web, "window.seen = true; 1"));
+        const failure = send(o.cls("NSError"), "errorWithDomain:code:userInfo:", Id, .{ str("NSURLErrorDomain"), code, info });
+        try std.testing.expect(web_host.showFailure(tab.web, failure));
+        try testWaitScript(tab.web, failed ++ " && document.links.length === 0");
+        try std.testing.expectEqualStrings(secure, o.text(tab.url));
+    }
+
+    // An explicit HTTP address is still a valid user choice.
+    var plain_buffer: [64]u8 = undefined;
+    const plain = try std.fmt.bufPrint(&plain_buffer, "http://127.0.0.1:{d}/one", .{port});
+    try w.presentPalette(true);
+    ui.native.textField(w.input).setText(plain);
+    try w.search();
+    try std.testing.expectEqualStrings(plain, o.text(w.results.items[0].address));
+    w.selection = 0;
+    try w.activateResult(0);
+    try testWaitScript(tab.web, "location.protocol === 'http:' && document.readyState === 'complete'");
     try std.testing.expectEqualStrings(plain, o.text(tab.url));
     try std.testing.expectEqualStrings("", toolbar.note.text());
-
-    // An address with a scheme of its own gets no offer, and neither does a failure after leaving the typed one.
-    try load(w, tab, a.url(secure));
-    try std.testing.expect(tab.assumed == null);
-    try testWaitScript(tab.web, "document.title === 'Unable to open this page' && document.readyState === 'complete' && !document.querySelector('#unencrypted')");
-    try std.testing.expectEqualStrings("Not loaded", toolbar.note.text());
     try std.testing.expect(origami_test_desktop_isolated());
 }
 

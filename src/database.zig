@@ -134,6 +134,10 @@ pub const Database = struct {
             inline for (.{ "tabs", "closed_tabs", "closed_window_tabs" }) |table|
                 if (!try self.hasColumn(table, "color")) try self.exec("ALTER TABLE " ++ table ++ " ADD COLUMN color TEXT");
         }
+        // Older builds saved prompt URLs and chat titles. Clear them before
+        // any window can restore a request, including in current-version profiles.
+        inline for (.{ "tabs", "closed_tabs", "closed_window_tabs" }) |table|
+            try self.exec("UPDATE " ++ table ++ " SET url=NULL,title='New Tab' WHERE kind='web' AND url IS NOT NULL AND origami_is_duck_ai_chat(url)");
         try self.exec("CREATE INDEX IF NOT EXISTS tabs_by_source ON tabs(source_tab_id); CREATE INDEX IF NOT EXISTS visits_by_tab ON visits(tab_id,id); CREATE INDEX IF NOT EXISTS visits_by_source ON visits(source_visit_id)");
         try self.exec(@embedFile("commands.sql"));
         if (found < 8) {
@@ -565,6 +569,32 @@ const UpgradeFixture = struct {
         _ = o.send(o.send(o.cls("NSFileManager"), "defaultManager", o.Id, .{}), "removeItemAtPath:error:", bool, .{ self.directory, @as(o.Id, null) });
     }
 };
+
+test "Duck.ai session records are cleared on opening an existing current-version profile" {
+    const pool = o.pool();
+    defer o.release(pool);
+    const fixture = try UpgradeFixture.init();
+    defer fixture.deinit();
+    {
+        const db = try Database.open(fixture.path);
+        defer db.deinit();
+        try db.exec(
+            \\UPDATE tabs SET url='https://duck.ai/chat?q=secret&prompt=1',title='Secret',color='blue' WHERE id='page';
+            \\UPDATE tabs SET url='https://duckduckgo.com/?q=ordinary',title='Ordinary' WHERE id='empty';
+            \\UPDATE closed_tabs SET url='https://duck.ai/chat#thread',title='Secret';
+            \\UPDATE closed_window_tabs SET url='https://duckduckgo.com/?q=secret&ia=chat',title='Secret';
+        );
+    }
+    for (0..2) |_| {
+        const db = try Database.open(fixture.path);
+        defer db.deinit();
+        inline for (.{ "tabs", "closed_tabs", "closed_window_tabs" }) |table|
+            try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM " ++ table ++ " WHERE kind='web' AND url IS NULL AND title='New Tab'", &.{}));
+        try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM tabs WHERE id='page' AND color='blue'", &.{}));
+        try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM tabs WHERE url='https://duckduckgo.com/?q=ordinary' AND title='Ordinary' AND source_tab_id='page'", &.{}));
+        try std.testing.expectEqualStrings("page", o.text(try db.string("SELECT selected_tab_id FROM windows WHERE id='saved'", &.{})));
+    }
+}
 
 test "upgrade preserves the complete saved profile across repeated launches" {
     const pool = o.pool();

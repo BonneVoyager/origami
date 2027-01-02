@@ -101,12 +101,9 @@ input with `? ` to force a search (for example, `? example.com`), or use
 
 An address typed without `http://` or `https://` opens over HTTPS. Only this
 Mac's own names and one-word local names such as `intranet/` open over HTTP.
-If the site does not answer over HTTPS, the error page says so and offers the
-same address over HTTP, with a warning that such a page can be read and changed
-on the way. Nothing loads over HTTP until you click that link. The offer is
-left out when HTTP would fare no better (the site cannot be found, or the Mac
-is offline), when the site answered and sent the tab elsewhere first, and for
-an address you typed with `https://` yourself.
+If HTTPS fails, Origami keeps the failed HTTPS address and shows an error.
+Reload retries HTTPS. The error page never offers an HTTP alternative.
+You can still enter an explicit `http://` address.
 
 Middle-click or `⌘`-click a link to open it in a new tab behind the current
 one. Hold `⇧` as well to switch to the new tab, or `⌥` to open a new window.
@@ -292,6 +289,17 @@ Private windows allow Duck.ai and exclude Codex. Duck.ai opens an ordinary
 tab at `https://duck.ai/chat?q=…&bang=true&prompt=1` and sends the query as
 the chat's first prompt. Choosing it as both engine and agent gives one result.
 
+Origami skips Duck.ai chats when recording visits, whether you use the agent,
+the search engine or `!ai`. History and its search suggestions also hide older
+Duck.ai visits without deleting them. Ordinary DuckDuckGo searches still appear.
+
+The live tab shows the chat's address and title. Origami saves that tab as
+a blank **New Tab**, so reopening a closed tab or restoring a window cannot
+resubmit a prompt. At startup Origami also clears Duck.ai addresses and
+titles from older saved tabs and recently closed tabs and windows. This applies
+to all pages on Duck.ai and the chat routes on DuckDuckGo. Bookmarks you
+create yourself and Duck.ai's own chat history are separate.
+
 Type a shortcut at either end of a palette query, such as `!g red pandas`,
 `red pandas!g`, or `red pandas !g`, then press Return to search that service. Supported shortcuts include Brave Search
 (`!brave`), Kagi (`!kagi`), Ecosia (`!ecosia`), Google (`!g`), Duck.ai (`!ai`), Wikipedia
@@ -436,8 +444,9 @@ shows its `/favicon.ico` if it has one, and otherwise no icon of its own.
 
 ## Visit history and activity
 
-Each committed HTTP, HTTPS, or file navigation creates a `visits` row with its
-`tab_id` and optional `source_visit_id`. Opening a history result preserves that exact visit
+Each committed HTTP, HTTPS, or file navigation except Duck.ai and local Codex
+chats creates a `visits` row with its `tab_id` and optional `source_visit_id`.
+Opening a history result preserves that exact visit
 ID as the origin, including palette results and new windows. Link origins are
 captured before loading, so later changes to the opener cannot change the trail.
 Reloads, back/forward, and same-document push/pop/hash navigations create visits.

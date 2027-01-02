@@ -41,6 +41,24 @@ pub fn url(text: []const u8) Id {
 pub fn absolute(value: Id) []const u8 {
     return o.text(o.send(value, "absoluteString", Id, .{}));
 }
+/// Duck.ai can replace a prompt URL with a conversation URL and put the
+/// question in the title. Recognize the site even after that change, and
+/// only the chat routes on DuckDuckGo's shared search host.
+pub fn isDuckAIChat(raw: []const u8) bool {
+    const uri = std.Uri.parse(raw) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    var buffer: [32]u8 = undefined;
+    const host = (uri.host orelse return false).toRaw(&buffer) catch return false;
+    const name = std.mem.trimEnd(u8, host, ".");
+    if (std.ascii.eqlIgnoreCase(name, "duck.ai") or std.ascii.eqlIgnoreCase(name, "www.duck.ai")) return true;
+    if (!std.ascii.eqlIgnoreCase(name, "duckduckgo.com") and !std.ascii.eqlIgnoreCase(name, "www.duckduckgo.com")) return false;
+    const path = uri.path.percent_encoded;
+    if (std.mem.eql(u8, path, "/chat") or std.mem.startsWith(u8, path, "/chat/")) return true;
+    const query = uri.query orelse return false;
+    var items = std.mem.splitScalar(u8, query.percent_encoded, '&');
+    while (items.next()) |item| if (std.mem.eql(u8, item, "ia=chat")) return true;
+    return false;
+}
 pub fn origin(value: Id) Id {
     const scheme = o.send(o.send(value, "scheme", Id, .{}), "lowercaseString", Id, .{});
     const s = o.text(scheme);
@@ -69,6 +87,26 @@ pub fn unencrypted(value: Id) bool {
     if (!std.ascii.eqlIgnoreCase(o.text(o.send(value, "scheme", Id, .{})), "http") or secure(value)) return false;
     const ip = std.Io.net.Ip4Address.parse(o.text(o.send(value, "host", Id, .{})), 0) catch return true;
     return ip.bytes[0] != 127;
+}
+
+test "Duck.ai chat history matches the site and DuckDuckGo chat routes only" {
+    for ([_][]const u8{
+        "https://duck.ai/chat?q=private&bang=true&prompt=1",
+        "https://DUCK.AI.:443/chat#thread",
+        "http://www.duck.ai/",
+        "https://duck.ai/?q=private",
+        "https://duckduckgo.com/?q=private&ia=chat&duckai=1",
+        "https://www.duckduckgo.com/chat",
+    }) |raw| try std.testing.expect(isDuckAIChat(raw));
+    for ([_][]const u8{
+        "https://duckduckgo.com/?q=duck.ai",
+        "https://duckduckgo.com/?q=ia=chat&ia=web",
+        "https://duckduckgo.com/chatting",
+        "https://duck.ai.example.org/chat?q=private",
+        "https://duck.ai@example.org/chat",
+        "https://example.org/?next=https://duck.ai/chat",
+        "file:///duck.ai/chat",
+    }) |raw| try std.testing.expect(!isDuckAIChat(raw));
 }
 
 test "loopback rewrites only unspecified http hosts" {

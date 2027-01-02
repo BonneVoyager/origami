@@ -43,7 +43,7 @@ WITH previous_tab AS (
     'clock' AS symbol, 'history' AS action, v.url, NULL AS tab_id, NULL AS window_id,
     3 AS category, 0 AS position, v.visited_at AS recency
   FROM recent_visits AS v
-  WHERE origami_matches(?2,v.title,v.url)
+  WHERE origami_matches(?2,v.title,v.url) AND NOT origami_is_duck_ai_chat(v.url)
     AND v.id=(SELECT newest.id FROM visits AS newest WHERE newest.url=v.url
       ORDER BY newest.visited_at DESC, newest.id DESC LIMIT 1)
     AND NOT EXISTS (SELECT 1 FROM tabs WHERE tabs.url=v.url)
@@ -60,7 +60,7 @@ WITH previous_tab AS (
     3 AS category, 0 AS position, v.visited_at AS recency
   FROM visits AS v NOT INDEXED
   WHERE (SELECT count(*) FROM recent_matches) < (SELECT n FROM budget)
-    AND origami_matches(?2,v.title,v.url)
+    AND origami_matches(?2,v.title,v.url) AND NOT origami_is_duck_ai_chat(v.url)
     AND v.id=(SELECT newest.id FROM visits AS newest WHERE newest.url=v.url
       ORDER BY newest.visited_at DESC, newest.id DESC LIMIT 1)
     AND NOT EXISTS (SELECT 1 FROM tabs WHERE tabs.url=v.url)

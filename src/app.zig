@@ -237,6 +237,7 @@ pub const Tab = struct {
     observation: Id = null,
     url: Id = null,
     title: Id = null,
+    title_from_chat: bool = false,
     draft: Id = null,
     draft_bang: bang.Input = .{},
     last_url: Id = null,
@@ -247,10 +248,6 @@ pub const Tab = struct {
     /// Only this one shows where the tab is going before it gets there; see
     /// `navigation.shownURL`.
     direction: Id = null,
-    /// The address the tab was last sent to, when the user typed it without a
-    /// scheme and Origami chose "https://" for it, until a page arrives. If
-    /// that address fails, the error page offers it over HTTP.
-    assumed: Id = null,
     navigation_source: ?i64 = null,
     awaiting_response: bool = false,
     navigation_pending: bool = false,
@@ -301,12 +298,6 @@ pub const Tab = struct {
         o.release(self.direction);
         self.direction = asked;
     }
-    /// `url` is an address whose "https://" Origami supplied, or null.
-    pub fn assume(self: *Tab, url: Id) void {
-        _ = o.retain(url);
-        o.release(self.assumed);
-        self.assumed = url;
-    }
     fn deinit(self: *Tab) void {
         agent.left(o.text(self.url), "");
         self.clearBlockedPopup();
@@ -339,7 +330,6 @@ pub const Tab = struct {
         o.release(self.last_url);
         o.release(self.navigation);
         o.release(self.direction);
-        o.release(self.assumed);
         alloc.destroy(self);
     }
     pub fn stopObserving(self: *Tab) void {
@@ -378,8 +368,6 @@ const Result = struct {
     tab: Id,
     window: Id,
     source_visit: ?i64 = null,
-    /// The address is typed text to which Origami added "https://".
-    assumed: bool = false,
     pub fn deinit(self: Result) void {
         inline for (.{ "title", "subtitle", "symbol", "action", "address", "tab", "window" }) |field| o.release(@field(self, field));
     }
@@ -671,7 +659,12 @@ pub const Window = struct {
                     tab.web = internal_bridge.create(native_ui.bounds(self.content), "OrigamiWebView", page, internal_requests.internalDispatch);
                     if (tab.web == null) return error.InternalPageUnavailable;
                     tab.observeNewPage();
-                } else if (tab.kind == .web and o.text(tab.url).len > 0) try load(self, tab, a.url(o.text(tab.url)));
+                } else if (tab.kind == .web) {
+                    if (self.store.takePendingChat(tab.id)) |request| {
+                        defer o.release(request);
+                        try load(self, tab, request);
+                    } else if (o.text(tab.url).len > 0) try load(self, tab, a.url(o.text(tab.url)));
+                }
                 try updated.append(alloc, tab);
             }
             const tab = updated.items[updated.items.len - 1];
@@ -1663,10 +1656,7 @@ pub const Window = struct {
         const engine = searchEngine();
         const destination = omnibox.interpretWithEngine(text, engine);
         if (destination) |d| {
-            if (d.kind == .navigation) {
-                try self.webSuggestion(0, d.text, d.url, null);
-                self.results.items[0].assumed = d.assumed;
-            }
+            if (d.kind == .navigation) try self.webSuggestion(0, d.text, d.url, null);
             if (d.force_search) try self.searchSuggestions(0, d.text, d.url, engine);
         }
         const rows = try self.store.searchWithTabMode(if (destination) |d| d.text else text, self.vertical_tabs, self.trails);
@@ -1685,10 +1675,7 @@ pub const Window = struct {
         if (destination) |d| if (d.kind != .navigation and !d.force_search) {
             const at = search_at orelse self.results.items.len;
             // Search choices precede the alternate address for an unknown TLD.
-            if (d.kind == .ambiguous) {
-                try self.webSuggestion(at, d.text, d.alternate, null);
-                self.results.items[at].assumed = d.assumed;
-            }
+            if (d.kind == .ambiguous) try self.webSuggestion(at, d.text, d.alternate, null);
             try self.searchSuggestions(at, d.text, d.url, engine);
         };
     }
@@ -1790,28 +1777,18 @@ pub const Window = struct {
                 });
                 return;
             }
-            // Wherever the address opens, its tab remembers that "https://" was Origami's choice.
-            const assumed: Id = if (r.assumed) url else null;
+            const origin = r.source_visit orelse if (self.selected()) |tab| tab.visit else null;
             if (modifiers & command != 0) {
                 if (modifiers & option != 0) {
-                    const child = try self.childWindowFrom(url, true, r.source_visit orelse if (self.selected()) |tab| tab.visit else null);
-                    if (child.selected()) |tab| tab.assume(assumed);
-                    self.dismissPalette();
-                    return self.sync();
+                    _ = try self.childWindowFrom(url, true, origin);
+                } else {
+                    _ = try self.addLinkTabFrom(try self.store.selected(), url, modifiers & shift != 0, origin);
                 }
-                const id = try self.addLinkTabFrom(try self.store.selected(), url, modifiers & shift != 0, r.source_visit orelse if (self.selected()) |tab| tab.visit else null);
-                self.dismissPalette();
-                try self.sync();
-                for (self.tabs.items) |tab| if (eq(tab.id, id)) tab.assume(assumed);
-                return;
+            } else {
+                const id = try self.store.navigate(url);
+                try model.setVisitSource(self.store.db, id, origin);
+                for (self.tabs.items) |tab| if (eq(tab.id, id)) try load(self, tab, url);
             }
-            const origin = r.source_visit orelse if (self.selected()) |tab| tab.visit else null;
-            const id = try self.store.navigate(url);
-            try model.setVisitSource(self.store.db, id, origin);
-            for (self.tabs.items) |tab| if (eq(tab.id, id)) {
-                try load(self, tab, url);
-                tab.assume(assumed);
-            };
             self.dismissPalette();
             try self.sync();
         } else {
@@ -2352,11 +2329,10 @@ pub fn load(w: *Window, tab: *Tab, url: Id) !void {
         w.finishDialog(false);
     };
     w.navigationIcon(tab, url);
-    tab.assume(null);
     o.release(tab.url);
     tab.url = o.retain(str(a.absolute(url)));
     w.updateTabMetadata(tab);
-    try w.store.db.execute("UPDATE tabs SET url=? WHERE id=?", &.{ value(tab.url), value(tab.id) });
+    try w.store.savePage(tab.id, url, null);
     send(tab.web, "setPageZoom:", void, .{try model.zoom(w.store.db, url)});
     if (send(url, "isFileURL", bool, .{})) {
         tab.direct(send(tab.web, "loadFileURL:allowingReadAccessToURL:", Id, .{ url, send(url, "URLByDeletingLastPathComponent", Id, .{}) }));
@@ -3868,6 +3844,7 @@ pub fn closeWindow(w: *Window) void {
     w.palette_ui = null;
     for (w.tabs.items) |tab| endTabActivity(w, tab, if (terminating) .quit else .close);
     w.closed = true;
+    w.store.clearPendingChats();
     syncExtensions();
     for (w.tabs.items) |tab| tab.deinit();
     w.tabs.clearRetainingCapacity();
