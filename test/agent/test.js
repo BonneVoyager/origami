@@ -132,6 +132,9 @@ test('the realm names a harness and nothing else when it starts a process', asyn
     assert.deepEqual(params.config.mcp_servers, { 'fake-tools': { enabled: false }, 'odd.tools': { enabled: false } });
     assert.deepEqual(Object.keys(params.config).filter(key => key.startsWith('mcp_servers.')), []);
     assert.equal(params.config['features.plugins'], false);
+    // Nor the tools that read this Mac: a shell, or a picture from its disk.
+    assert.equal(params.config['features.shell_tool'], false);
+    assert.equal(params.config['features.view_image'], false);
   }
 });
 

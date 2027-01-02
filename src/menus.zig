@@ -5,6 +5,7 @@ const std = @import("std");
 const o = @import("objc.zig");
 const j = @import("internal_json.zig");
 const internal_requests = @import("internal_requests.zig");
+const navigation = @import("navigation.zig");
 const ui = @import("ui.zig");
 const web_inspector = @import("web_inspector.zig");
 const bookmarks_service = @import("bookmarks_service.zig");
@@ -248,12 +249,9 @@ fn contextLink(hit: Id) Id {
     return send(hit, "absoluteLinkURL", Id, .{});
 }
 
-/// Whether the link menu of the page in `web` may open `url`. WebKit checks
-/// where a page may send the user only when the page follows a link itself. A
-/// local file is loaded with access to its whole folder, so only a page that
-/// is itself a local file may have one opened from its menu.
+/// Whether the link menu of the page in `web` may open `url`; see `navigation.opensLink`.
 fn opensLink(web: Id, url: Id) bool {
-    return !send(url, "isFileURL", bool, .{}) or send(send(web, "_committedURL", Id, .{}), "isFileURL", bool, .{});
+    return navigation.opensLink(send(web, "_committedURL", Id, .{}), url);
 }
 
 fn addMediaURLItem(menu: Id, hit: Id) void {

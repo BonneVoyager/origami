@@ -89,6 +89,53 @@ pub fn unencrypted(value: Id) bool {
     return ip.bytes[0] != 127;
 }
 
+fn privateIp4(b: [4]u8) bool {
+    return b[0] == 0 or b[0] == 10 or b[0] == 127 or (b[0] == 100 and b[1] & 0xc0 == 64) or (b[0] == 169 and b[1] == 254) or
+        (b[0] == 172 and b[1] & 0xf0 == 16) or (b[0] == 192 and b[1] == 168);
+}
+/// Whether `value` names this Mac or a place on the network around it, rather
+/// than one on the internet: a loopback, private or link-local address, or a
+/// name only a local network resolves. What listens there often trusts
+/// whatever reaches it, so Origami does not go there on a page's word.
+/// A name that resolves to such an address is not recognised: the server it
+/// reaches is told that name, which is not its own.
+pub fn local(value: Id) bool {
+    var host = std.mem.trimEnd(u8, o.text(o.send(o.send(value, "host", Id, .{}), "lowercaseString", Id, .{})), ".");
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
+    if (host.len == 0) return true;
+    if (std.Io.net.Ip6Address.parse(host, 0)) |ip| {
+        const b = ip.bytes;
+        if (std.mem.allEqual(u8, b[0..15], 0) and b[15] <= 1) return true;
+        if (b[0] & 0xfe == 0xfc or (b[0] == 0xfe and b[1] & 0xc0 == 0x80)) return true;
+        // An IPv4 address written as an IPv6 one.
+        return std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff and privateIp4(b[12..16].*);
+    } else |_| {}
+    if (std.Io.net.Ip4Address.parse(host, 0)) |ip| return privateIp4(ip.bytes) else |_| {}
+    const label = host[if (std.mem.lastIndexOfScalar(u8, host, '.')) |dot| dot + 1 else 0..];
+    // A last label that is a number makes the host an address, in one of the
+    // spellings a URL parser reads as one ("127.1", "0x7f.1", "2130706433").
+    if (std.ascii.isDigit(label[0])) return true;
+    if (label.len == host.len) return true;
+    inline for (.{ "localhost", "local", "internal", "lan", "home", "corp", "intranet" }) |suffix| if (std.mem.eql(u8, label, suffix)) return true;
+    return std.mem.endsWith(u8, host, ".home.arpa");
+}
+
+test "local addresses are this Mac's, a private network's, and names only such a network resolves" {
+    const p = o.pool();
+    defer o.release(p);
+    inline for (.{
+        "http://127.0.0.1:8123/x",     "http://127.8.9.1/",          "http://localhost:3000/", "http://LOCALHOST./",         "http://app.localhost/",
+        "http://10.1.2.3/",            "http://172.16.0.1/",         "http://172.31.255.1/",   "http://192.168.1.1/",        "http://169.254.169.254/",
+        "http://100.64.0.1/",          "http://0.0.0.0/",            "http://[::1]:9/",        "http://[::]/",               "http://[fe80::1]/",
+        "http://[fd12:3456::1]/",      "http://[::ffff:127.0.0.1]/", "http://printer.local/",  "http://nas.lan/",            "http://intranet/",
+        "http://router.home.arpa/",    "http://127.1/",              "http://2130706433/",     "http://0x7f.0.0.1/",         "http://build.internal/",
+    }) |text| try std.testing.expect(local(url(text)));
+    inline for (.{
+        "https://example.com/favicon.ico", "https://cdn.example.net:8443/i.png", "http://8.8.8.8/",      "http://172.32.0.1/", "http://192.169.1.1/",
+        "http://100.128.0.1/",             "https://[2606:4700::1111]/",         "https://localhost.example.com/", "https://local.example/", "https://1password.com/",
+    }) |text| try std.testing.expect(!local(url(text)));
+}
+
 test "Duck.ai chat history matches the site and DuckDuckGo chat routes only" {
     for ([_][]const u8{
         "https://duck.ai/chat?q=private&bang=true&prompt=1",

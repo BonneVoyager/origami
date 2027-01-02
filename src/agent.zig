@@ -277,6 +277,19 @@ fn chatId(s: *const State, address: []const u8) ?[]const u8 {
     if (!chatAddress(path)) return null;
     return path[std.mem.lastIndexOfScalar(u8, path, '/').? + 1 ..];
 }
+/// Whether `url` is at the address this server has, or had when it last ran:
+/// the origin of its pages, whether or not the server is there to answer.
+pub fn claims(db: sql.Database, url: Id) bool {
+    if (url == null) return false;
+    if (owns(url)) return true;
+    const scheme = send(url, "scheme", Id, .{});
+    const host = send(url, "host", Id, .{});
+    const port = send(url, "port", Id, .{});
+    if (scheme == null or host == null or port == null) return false;
+    if (!std.ascii.eqlIgnoreCase(o.text(scheme), "http") or !std.mem.eql(u8, o.text(host), "127.0.0.1")) return false;
+    const saved = std.fmt.parseInt(u16, o.text(db.setting("agent.port") catch return false), 10) catch return false;
+    return send(port, "unsignedShortValue", u16, .{}) == saved;
+}
 /// Whether `url` is one of this server's pages.
 pub fn owns(url: Id) bool {
     const s = state orelse return false;
@@ -312,7 +325,7 @@ fn pageAsset(path: []const u8) ?http.Asset {
         path[4..]
     else
         return null;
-    for (assets.ui) |file| if (std.mem.eql(u8, file.name, name)) return .{ .content_type = contentType(name), .body = file.body };
+    for (assets.ui) |file| if (std.mem.eql(u8, file.name, name)) return .{ .content_type = contentType(name), .body = file.body, .page = chatAddress(path) };
     return null;
 }
 fn realmAsset(key: Id) callconv(.c) Id {

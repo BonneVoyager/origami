@@ -31,7 +31,9 @@ The field marks two kinds of page:
 An HTTPS page has no mark: WebKit does not load one whose certificate it cannot
 verify. When the field is too narrow for the words and the whole site name, the
 words drop out and the sign and the color stay. Before horizontal tabs the
-field is 240 points wide, and narrows to 160 points as the window does.
+field is 240 points wide, and narrows to 160 points as the window does. A site
+name too long for the field is cut at its start, so the end of the name, which
+says whose site it is, is always in view.
 
 Right-click beside these controls, or the empty space around the tabs, to show
 or hide the navigation buttons, the address bar, or Reload. You can also use
@@ -48,6 +50,10 @@ going, until a page arrives there. If that navigation ends without one, or the
 page that opened it writes into it instead, it says `about:blank`. Until a
 page has arrived, nothing in it can show a message, ask for a permission or
 open a file picker.
+
+A tab you send somewhere says where it is going at once. A tab an extension
+sends somewhere goes on showing the address of the page still on screen, and
+changes when the new page arrives, as it does for a link the page follows itself.
 
 ### Vertical tabs
 
@@ -232,7 +238,8 @@ popup with `window.close()`, including after moving to another window.
 
 Use **File → Open File…** (`⌘O`) to open one or more local files in tabs.
 **Save Page As…** (`⌘S`) captures the current page as a self-contained
-`.webarchive`. **Print…** (`⌘P`) opens the macOS print panel, including Save as
+`.webarchive`, marked as coming from the web as a download is.
+**Print…** (`⌘P`) opens the macOS print panel, including Save as
 PDF. Cancelling a file dialog leaves tabs and files unchanged. Open File keeps
 its originating window even if another window becomes active.
 
@@ -250,7 +257,10 @@ available through the command palette.
 
 Page context menus start with Back and Forward, disabled when unavailable.
 Link menus contain Open Link in New Tab and Open Link in New Window. Both are
-disabled for a link to a local file, unless the page is itself a local file.
+disabled for a link to a local file, unless the page is itself a local file,
+for a `data:` link, and for a link to a chat with the agent on any page but
+the agent's own. A Command-click and a middle click open what these commands
+open, and nothing otherwise.
 Targeting an image, video, or audio adds Copy Image URL, Copy Video URL, or Copy
 Audio URL, including media inside links. Use
 **Develop → Show Web Inspector** (`⌥⌘I`) or a non-link menu's **Inspect Element**
@@ -336,7 +346,14 @@ closes. A chat left open then says that it lost the agent, and reloading it
 continues the conversation once Codex is chosen again. The server answers chat
 tabs only. It refuses what a browser marks as asked for by a page of another
 site, or of another port on this Mac, and Origami does not follow a site's
-redirect to a chat address. Codex itself is one `codex app-server` process shared
+redirect to a chat address. It also refuses a request that does not say where
+it comes from, which no browser showing a chat sends: another program on this
+Mac, or Origami's own fetch of a site's icon. It shows a page only at the
+address of a chat: a tab or frame sent anywhere else on its port gets nothing,
+and an address there that fails shows Origami's error page as a page of no
+site. Extensions are kept out of chats whatever website access you gave them:
+none runs in a chat, reads its address or title, or sends a tab to one.
+Codex itself is one `codex app-server` process shared
 by every chat. It starts when **Ask Agent** is highlighted in the palette
 (including by default) or you open a chat tab, and stops after half an
 hour without use. See [the agent bridge](../src/agent.zig) for an overview of how
@@ -346,7 +363,8 @@ This is a proof of concept. Answers come from ChatGPT's Instant model (GPT-6
 Sol at low reasoning effort) until you pick another model or effort from the
 picker beside the chat's input. Your selection applies to the current chat and new chats.
 Other open chats keep their settings. Origami leaves out your
-plugins, MCP servers and the other tools an answer does not need. It turns off
+plugins, MCP servers and the other tools an answer does not need, among them
+the shell and the tool that reads a picture from this Mac's disk. It turns off
 each MCP server by name, so if Codex cannot report which servers it has, no
 conversation starts and the chat says why. File and image attachments are not
 supported.
@@ -388,7 +406,9 @@ Installed extension action icons appear on the right side of the native toolbar.
 Use the Extensions page to enable, disable or remove extensions and open their
 options. Reviewed `contextMenus`/`menus` permissions allow extension entries in
 website context menus. Website access is limited to regular HTTP(S) pages.
-Private windows, internal pages and local files are excluded. Extensions run through WebKit's
+Private windows, internal pages and local files are excluded. So are the
+Chrome Web Store, where an extension could change which extension you are
+about to add, and chats with Origami's agent. Extensions run through WebKit's
 public `WKWebExtension` APIs, so Chrome compatibility is partial. Automatic
 updates, native messaging and optional permission grants are not supported.
 
@@ -440,7 +460,10 @@ Origami filters history with a Zig Unicode matcher in SQLite. It stores no
 separate full-text index or normalized copy of the history. Tabs reuse a
 bounded favicon cache, with separate caches for private sessions. Site icons
 are read as PNG, ICO, JPEG, GIF or WebP. A site that offers only an SVG icon
-shows its `/favicon.ico` if it has one, and otherwise no icon of its own.
+shows its `/favicon.ico` if it has one, and otherwise no icon of its own. A
+picture of more than 2048 pixels a side is not read as an icon. A page names
+its own icon, so Origami fetches one at an address of this Mac or of a private
+network only for a page of that same site, and follows no redirect to one.
 
 ## Visit history and activity
 
@@ -452,6 +475,12 @@ captured before loading, so later changes to the opener cannot change the trail.
 Reloads, back/forward, and same-document push/pop/hash navigations create visits.
 `replaceState` updates the current visit. Provisional failures retain the displayed
 visit. `visited_at` records commit time even for never-focused background pages.
+
+A page can change its own address as often as it likes, so what one tab adds
+is bounded. A tab records 30 visits at once and one more every two seconds.
+Past that, a change of address moves the tab's last visit on to the new
+address. An address longer than 64 KB is not recorded, and a title is kept to
+its first 1,024 characters.
 
 `visit_events` stores only `focus` and `blur`, linked to the visit. Blur reasons
 include tab/window switching, leaving the app, navigation, close, quit, sleep,
@@ -484,7 +513,9 @@ A page chooses the moment its prompt appears, so the prompt guards against a
 click meant for something else. Allow stands alone at the left of the dialog,
 away from where the buttons of a page's own messages stand; Block and Not Now
 take those places. Allow does nothing for the first half second, and Return
-never answers a permission prompt. Escape answers Not Now.
+never answers a permission prompt, in the Find field included: there it goes
+on finding. Escape answers Not Now. The prompt names the site that asks, and
+a name too long for it is cut at its start, so its end is always in view.
 
 Messages a page shows with `alert()`, `confirm()` and `prompt()` name the site
 of the frame that asked, and say **Embedded page at** before it when another
@@ -503,6 +534,25 @@ and forwards location updates and failures to WebKit. High accuracy requests
 use Core Location's best accuracy. Updates stop when the last page stops
 requesting them. Disabled services and system denial produce an error instead
 of leaving the page waiting for coordinates.
+
+### Links that open other apps
+
+A link another app handles, such as a meeting or a mail link, asks before it
+opens: the prompt names the app and the site that sent the link. When a site
+sends the tab to such a link by a redirect, that site is named, not the page
+the tab was leaving. A link you typed or chose yourself is no site's.
+
+**Always allow** lets a site open one kind of link without asking again. It
+is offered only for a site served over HTTPS or by this Mac, and applies to
+that site alone, however the tab came to the link. Mail and news links open
+without a prompt when you click them. A page that follows one by itself is
+asked about like any other. A frame inside a page hands a link to an app only
+on a click, a link that opens a new window included.
+
+A page chooses the moment this prompt appears too. Its Open button does
+nothing for the first half second, and a key held down does not answer it.
+Once you cancel, the page cannot raise the prompt again until you click in
+the page, reload it or go elsewhere.
 
 ## Downloads
 

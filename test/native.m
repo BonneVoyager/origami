@@ -2,6 +2,7 @@
 #import <objc/runtime.h>
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
+#include <zlib.h>
 
 // Counts real renderer activity without retaining the WebView. The controller
 // owns the probe; the test retains it separately to inspect activity after close.
@@ -760,6 +761,22 @@ void *origami_test_key_event(void *window, const char *characters, NSUInteger mo
     return (__bridge_retained void *)local;
 }
 
+// Delivers a key press as AppKit does for one that is no Command shortcut: to
+// the window, whose first responder gets it before any key equivalent does.
+// origami_test_key asks the key equivalents first.
+bool origami_test_send_key(void *windowValue, const char *characters, unsigned short code, BOOL repeat) {
+    NSWindow *window = (__bridge NSWindow *)windowValue;
+    NSString *text = [NSString stringWithUTF8String:characters];
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:window.windowNumber context:nil characters:text charactersIgnoringModifiers:text isARepeat:repeat keyCode:code];
+    // Dequeuing makes it NSApp.currentEvent, as the event loop would.
+    [NSApp postEvent:event atStart:YES];
+    event = [NSApp nextEventMatchingMask:NSEventMaskKeyDown untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];
+    if (!event) return false;
+    [window sendEvent:event];
+    return true;
+}
+
 void *origami_test_trackpad_event(void *referenceValue, double x, double y, double delta,
     NSUInteger modifiers, int64_t phase, int64_t momentum) {
     OrigamiTestWheelEvent *source = (__bridge_transfer OrigamiTestWheelEvent *)origami_test_scroll_event(referenceValue, x, y, delta, true, modifiers);
@@ -1401,3 +1418,61 @@ void origami_test_document_save_complete(void *url, bool accepted) {
 }
 void *origami_test_document_print_window(void) { return (__bridge void *)documentPrintWindow; }
 bool origami_test_document_print_panel(void) { return documentPrintOperation.showsPrintPanel; }
+
+@interface NSObject (OrigamiTestExtensions)
+- (void)acceptDirectory:(NSURL *)directory identifier:(NSString *)identifier metadata:(NSDictionary *)metadata completion:(void (^)(NSError *))completion;
+- (NSURL *)staging;
+- (NSMutableDictionary *)pending;
+- (NSDictionary *)entries;
+@end
+// Stages an unpacked extension of one content script for review, by the path
+// a downloaded one takes, and returns the token its review is answered with.
+// It asks for every website, as the extensions people install do.
+void *origami_test_stage_extension(void *managerPointer, void *manifest, void *script) {
+    id manager = (__bridge id)managerPointer;
+    NSURL *directory = [[manager staging] URLByAppendingPathComponent:@"staged" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    [(__bridge NSString *)manifest writeToURL:[directory URLByAppendingPathComponent:@"manifest.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [(__bridge NSString *)script writeToURL:[directory URLByAppendingPathComponent:@"content.js"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    __block BOOL done = NO; __block NSError *failure = nil;
+    [manager acceptDirectory:directory identifier:@"abcdefghijklmnopabcdefghijklmnop" metadata:@{@"permissions": @[], @"grantableHostPermissions": @[@"http://*/*", @"https://*/*"], @"warnings": @[]} completion:^(NSError *error) { failure = error; done = YES; }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15];
+    while (!done && deadline.timeIntervalSinceNow > 0) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    if (!done || failure) return NULL;
+    return (__bridge void *)[manager pending][@"token"];
+}
+// What WebKit answers when the one installed extension asks for an address:
+// 2 when the user gave it that site, -3 when it is withheld whatever they gave.
+long origami_test_extension_access(void *managerPointer, void *url) {
+    id entry = [[(__bridge id)managerPointer entries] allValues].firstObject;
+    WKWebExtensionContext *context = [entry valueForKey:@"context"];
+    return context ? [context permissionStatusForURL:(__bridge NSURL *)url] : 0;
+}
+
+// A black one-bit PNG of the given size: however many pixels it names, its
+// bytes stay few, as a picture made to exhaust a decoder's memory would be.
+void *origami_test_png(uint32_t width, uint32_t height) {
+    NSMutableData *rows = [NSMutableData dataWithLength:(NSUInteger)height * (1 + (width + 7) / 8)];
+    uLongf packedLength = compressBound(rows.length);
+    NSMutableData *packed = [NSMutableData dataWithLength:packedLength];
+    if (compress2(packed.mutableBytes, &packedLength, rows.bytes, rows.length, 9) != Z_OK) return NULL;
+    packed.length = packedLength;
+    NSMutableData *png = [NSMutableData dataWithBytes:"\x89PNG\r\n\x1a\n" length:8];
+    void (^chunk)(const char *, NSData *) = ^(const char *type, NSData *body) {
+        uint32_t length = CFSwapInt32HostToBig((uint32_t)body.length);
+        [png appendBytes:&length length:4];
+        NSMutableData *typed = [NSMutableData dataWithBytes:type length:4];
+        [typed appendData:body];
+        [png appendData:typed];
+        uint32_t check = CFSwapInt32HostToBig((uint32_t)crc32(0, typed.bytes, (uInt)typed.length));
+        [png appendBytes:&check length:4];
+    };
+    // Width, height, one bit a pixel, greyscale.
+    uint32_t size[2] = { CFSwapInt32HostToBig(width), CFSwapInt32HostToBig(height) };
+    NSMutableData *header = [NSMutableData dataWithBytes:size length:8];
+    [header appendBytes:"\x01\x00\x00\x00\x00" length:5];
+    chunk("IHDR", header);
+    chunk("IDAT", packed);
+    chunk("IEND", [NSData data]);
+    return (__bridge_retained void *)png;
+}

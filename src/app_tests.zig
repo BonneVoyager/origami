@@ -3680,14 +3680,18 @@ fn testPermissionResult(web: Id, expected: []const u8) !void {
 }
 
 extern "c" fn origami_test_message_call(Id, Id, bool, isize, ?*anyopaque, *const fn (?*anyopaque, isize) callconv(.c) void) void;
-/// Whether one of the dialog panel's own labels reads `text`.
-fn panelShows(panel: Id, text: []const u8) bool {
+/// The dialog panel's own label that reads `text`.
+fn panelLabel(panel: Id, text: []const u8) Id {
     const views = send(panel, "subviews", Id, .{});
     for (0..send(views, "count", usize, .{})) |i| {
         const view = send(views, "objectAtIndex:", Id, .{i});
-        if (send(view, "isKindOfClass:", bool, .{o.cls("NSTextField")}) and eqText(send(view, "stringValue", Id, .{}), text)) return true;
+        if (send(view, "isKindOfClass:", bool, .{o.cls("NSTextField")}) and eqText(send(view, "stringValue", Id, .{}), text)) return view;
     }
-    return false;
+    return null;
+}
+/// Whether one of the dialog panel's own labels reads `text`.
+fn panelShows(panel: Id, text: []const u8) bool {
+    return panelLabel(panel, text) != null;
 }
 
 test "a page's message shows only over its own tab and names the frame that asked" {
@@ -3802,11 +3806,17 @@ fn testDialog(w: *Window, tab: *Tab, kind: @FieldType(Dialog, "kind")) !Dialog {
     try std.testing.expect(d.kind == kind and d.tab == tab);
     return d;
 }
+/// Answers an app prompt that has stood long enough for its answer to count,
+/// without waiting that long.
+fn acceptAppPrompt(w: *Window) void {
+    if (w.dialog) |*d| d.shown -= app.permission_delay;
+    w.finishDialog(true);
+}
 /// Accepts the app prompt and checks the link reached the app.
 fn testOpenAppLink(w: *Window, tab: *Tab, expected: []const u8) !void {
     _ = try testDialog(w, tab, .app_link);
     const before = origami_test_external_url_count();
-    w.finishDialog(true);
+    acceptAppPrompt(w);
     try std.testing.expectEqual(before + 1, origami_test_external_url_count());
     try std.testing.expectEqualStrings(expected, a.absolute(origami_test_external_url()));
 }
@@ -3916,6 +3926,13 @@ test "frames hand off app URLs only from user gestures" {
         try std.testing.expect(w.dialog == null and tab.pending_app_link == null);
         try std.testing.expectEqual(before, origami_test_external_url_count());
         try std.testing.expectEqual(@as(usize, 1), w.tabs.items.len);
+        // Nor by sending its link to a new window, which has no frame to be judged by.
+        o.release(try testJavaScript(tab.web, "var h=document.createElement('iframe');h.srcdoc='<a target=\"_blank\" href=\"origami-oauth-test://callback?state=new-window\">x</a>';h.onload=()=>{h.contentDocument.querySelector('a').click();window.unwindowed=true};document.body.appendChild(h);true"));
+        try testWaitScript(tab.web, "window.unwindowed === true");
+        testSettle();
+        try std.testing.expect(w.dialog == null and tab.pending_app_link == null);
+        try std.testing.expectEqual(before, origami_test_external_url_count());
+        try std.testing.expectEqual(@as(usize, 1), w.tabs.items.len);
     }
     try std.testing.expect(origami_test_desktop_isolated());
 }
@@ -3964,7 +3981,7 @@ test "app link prompts remember sites, choose apps and recover when apps change"
         try std.testing.expect(!send(ui.native.id(second.make_default.?), "isHidden", bool, .{}));
         second.always.?.setChecked(true);
         second.make_default.?.setChecked(true);
-        w.finishDialog(true);
+        acceptAppPrompt(w);
         try std.testing.expect(!tab.app_link_dismissed);
         try std.testing.expectEqual(before + 1, origami_test_external_url_count());
         try std.testing.expectEqualStrings("Preview.app", o.text(origami_test_external_app()));
@@ -3989,7 +4006,7 @@ test "app link prompts remember sites, choose apps and recover when apps change"
         try std.testing.expect(third.picker == null and third.make_default == null);
         try std.testing.expectEqual(@as(i64, 0), try w.store.db.scalar("SELECT count(*) FROM app_link_sites", &.{}));
         third.always.?.setChecked(true);
-        w.finishDialog(true);
+        acceptAppPrompt(w);
         try std.testing.expectEqualStrings("TextEdit.app", o.text(origami_test_external_app()));
         try std.testing.expectEqual(@as(i64, 1), try w.store.db.scalar("SELECT count(*) FROM app_link_sites WHERE bundle_id IS NULL", &.{}));
 
@@ -4262,12 +4279,22 @@ test "a web page's link menu does not open local files" {
     try waitForPath(tab.web, "/two");
     const windows = app.windows.items.len;
     {
-        const menu = origami_test_context_menu(tab.web, null, local, false);
-        defer o.release(menu);
-        for (0..2) |i| try std.testing.expect(!send(send(menu, "itemAtIndex:", Id, .{i}), "isEnabled", bool, .{}));
-        // Neither action opens it, however it is reached.
-        openLinkTab(app.delegate, o.sel("openLinkTab:"), send(menu, "itemAtIndex:", Id, .{@as(usize, 0)}));
-        menus.openLinkWindow(app.delegate, o.sel("openLinkWindow:"), send(menu, "itemAtIndex:", Id, .{@as(usize, 1)}));
+        // A data: link writes its own address, here one that starts like a sign-in page's.
+        const written = a.url("data:text/html;https://accounts.example.com/signin,%3Ctitle%3ESign%20in%3C%2Ftitle%3E");
+        for ([_]Id{ local, written }) |refused| {
+            const menu = origami_test_context_menu(tab.web, null, refused, false);
+            defer o.release(menu);
+            for (0..2) |i| try std.testing.expect(!send(send(menu, "itemAtIndex:", Id, .{i}), "isEnabled", bool, .{}));
+            // Neither action opens it, however it is reached.
+            openLinkTab(app.delegate, o.sel("openLinkTab:"), send(menu, "itemAtIndex:", Id, .{@as(usize, 0)}));
+            menus.openLinkWindow(app.delegate, o.sel("openLinkWindow:"), send(menu, "itemAtIndex:", Id, .{@as(usize, 1)}));
+            try std.testing.expectEqual(@as(usize, 1), w.tabs.items.len);
+            try std.testing.expectEqual(windows, app.windows.items.len);
+        }
+        // Nor does a Command-click or a middle click, into a tab or a window; the page stays where it is.
+        for ([_]usize{ command, command | shift, command | option }) |flags| try std.testing.expect(origami_test_link_policy(tab.web, written, flags));
+        try std.testing.expect(origami_test_middle_link_policy(tab.web, written, 0));
+        testSettle();
         try std.testing.expectEqual(@as(usize, 1), w.tabs.items.len);
         try std.testing.expectEqual(windows, app.windows.items.len);
         // The same page's links to the web stay available.
@@ -7495,7 +7522,7 @@ test "agent server answers a request whose header name is not text" {
         var address: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
         try std.testing.expectEqual(@as(c_int, 0), c.connect(socket, @ptrCast(&address), @sizeOf(c.sockaddr.in)));
         var buffer: [128]u8 = undefined;
-        const request = try std.fmt.bufPrint(&buffer, "GET /api/unknown HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n{s}: a\r\nConnection: close\r\n\r\n", .{ port, name });
+        const request = try std.fmt.bufPrint(&buffer, "GET /api/unknown HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nSec-Fetch-Site: same-origin\r\n{s}: a\r\nConnection: close\r\n\r\n", .{ port, name });
         try std.testing.expectEqual(@as(isize, @intCast(request.len)), c.write(socket, request.ptr, request.len));
         // The realm answers on the main thread, so the reply needs the run loop.
         var reply: [64]u8 = undefined;
@@ -7969,6 +7996,8 @@ test "vertical sidebar address opens the full URL and navigation buttons follow 
     const reload = ui.native.id(toolbar.reload);
     const glyph = ui.native.id(toolbar.glyph);
     const search_frame = toolbar.label.view().frame();
+    // The hint loses its end when it does not fit (NSLineBreakByTruncatingTail is 4).
+    try std.testing.expectEqual(@as(usize, 4), send(ui.native.id(toolbar.label), "lineBreakMode", usize, .{}));
     try std.testing.expect(!send(glyph, "isHidden", bool, .{}));
     for ([_]Id{ back, forward, reload }) |button| {
         try std.testing.expect(!send(button, "isEnabled", bool, .{}));
@@ -8011,6 +8040,9 @@ test "vertical sidebar address opens the full URL and navigation buttons follow 
     try testClick(forward);
     try waitForPath(tab.web, "/two");
     try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buffer, "localhost:{d}", .{port}), toolbar.label.text());
+    // A site's name loses only its start (3): the end says whose site it is,
+    // and a name cut in the middle could be made to begin as another's.
+    try std.testing.expectEqual(@as(usize, 3), send(ui.native.id(toolbar.label), "lineBreakMode", usize, .{}));
     try std.testing.expect(!send(forward, "isEnabled", bool, .{}));
     try testClick(ui.native.id(toolbar.address));
     try std.testing.expect(w.input != null and !w.palette_embedded);
@@ -8026,6 +8058,7 @@ test "vertical sidebar address opens the full URL and navigation buttons follow 
 
     try perform(w, .settings);
     try std.testing.expectEqualStrings("origami://settings", toolbar.label.text());
+    try std.testing.expectEqual(@as(usize, 5), send(ui.native.id(toolbar.label), "lineBreakMode", usize, .{}));
     try std.testing.expect(!send(glyph, "isHidden", bool, .{}));
     try std.testing.expectEqual(search_frame, toolbar.label.view().frame());
     try std.testing.expect(!send(back, "isEnabled", bool, .{}));
@@ -8124,6 +8157,13 @@ test "a tab shows where it is going only when the user sent it there" {
     try waitForDeparture(tab, "/elsewhere");
     try std.testing.expectEqualStrings(home, o.text(tab.url));
     try std.testing.expectEqualStrings(site, toolbar.label.text());
+    // An extension that sends the tab somewhere (tabs.update) is not the user
+    // either: the page it has not replaced yet keeps its own address.
+    _ = try performExtensionNavigation(0, w.native, tab.id, a.url(try std.fmt.bufPrint(&buffer, "http://localhost:{d}/extension", .{silent})));
+    try waitForDeparture(tab, "/extension");
+    try std.testing.expectEqualStrings(home, o.text(tab.url));
+    try std.testing.expectEqualStrings(site, toolbar.label.text());
+    try std.testing.expectEqualStrings(home, o.text(try w.store.db.string("SELECT url FROM tabs WHERE id=?", &.{.{ .text = o.text(tab.id) }})));
 
     // Where the user sends the tab shows at once.
     var chosen_buffer: [64]u8 = undefined;
@@ -9237,6 +9277,10 @@ test "browser menus save a captured archive or PDF and construct a native print 
     origami_test_document_save_complete(destination, true);
     const data = send(o.cls("NSData"), "dataWithContentsOfURL:", Id, .{destination});
     try std.testing.expect(data != null);
+    // The saved page is marked as coming from the web, as a download is.
+    var archive_mark: Id = null;
+    try std.testing.expect(send(destination, "getResourceValue:forKey:error:", bool, .{ &archive_mark, NSURLQuarantinePropertiesKey, @as(Id, null) }));
+    try std.testing.expect(eqText(send(archive_mark, "objectForKey:", Id, .{str("LSQuarantineType")}), "LSQuarantineTypeWebDownload"));
     const archive = send(o.cls("NSPropertyListSerialization"), "propertyListWithData:options:format:error:", Id, .{ data, @as(usize, 0), @as(Id, null), @as(Id, null) });
     const resource = send(archive, "objectForKey:", Id, .{str("WebMainResource")});
     const html_data = send(resource, "objectForKey:", Id, .{str("WebResourceData")});
@@ -9275,6 +9319,9 @@ test "browser menus save a captured archive or PDF and construct a native print 
     const pdf_destination = send(files.directory, "URLByAppendingPathComponent:", Id, .{str("saved.pdf")});
     origami_test_document_save_complete(pdf_destination, true);
     try std.testing.expect(send(pdf_data, "isEqualToData:", bool, .{send(o.cls("NSData"), "dataWithContentsOfURL:", Id, .{pdf_destination})}));
+    var pdf_mark: Id = null;
+    try std.testing.expect(send(pdf_destination, "getResourceValue:forKey:error:", bool, .{ &pdf_mark, NSURLQuarantinePropertiesKey, @as(Id, null) }));
+    try std.testing.expect(eqText(send(pdf_mark, "objectForKey:", Id, .{str("LSQuarantineType")}), "LSQuarantineTypeWebDownload"));
     try testUnfinishedPDFSave(w, files);
     origami_test_activity_reset();
     try std.testing.expect(origami_test_desktop_isolated());
@@ -9535,4 +9582,449 @@ test "a lost response to a form submission is cancelled without submitting the f
         try std.testing.expectEqual(@as(isize, 0), policy);
         try std.testing.expectEqual(std.mem.eql(u8, std.mem.span(method), "GET"), tab.recovery != null);
     }
+}
+
+extern "c" fn origami_test_send_key(Id, [*:0]const u8, u16, bool) bool;
+/// A page whose HTML the test writes, on the test server's `localhost` name.
+fn writtenPage(buffer: []u8, port: c_int, html: []const u8) !Id {
+    const encoded = send(str(html), "stringByAddingPercentEncodingWithAllowedCharacters:", Id, .{send(o.cls("NSCharacterSet"), "alphanumericCharacterSet", Id, .{})});
+    return a.url(try std.fmt.bufPrint(buffer, "http://localhost:{d}/written?html={s}", .{ port, o.text(encoded) }));
+}
+fn pumpFor(seconds: f64) void {
+    const until = model.now() + seconds;
+    while (model.now() < until) pump();
+}
+
+test "an app link is asked for by the address that sent it, not by the page the tab is leaving" {
+    const p = o.pool();
+    defer o.release(p);
+    try prepareTestApplication();
+    defer finishTestApplication();
+    origami_test_external_urls_install(true);
+    defer origami_test_external_urls_install(false);
+    origami_test_external_installed(0);
+    origami_test_external_open_fails(false);
+    var port: c_int = 0;
+    const server = origami_test_private_server_start(&port);
+    try std.testing.expect(server != null);
+    defer origami_test_private_server_stop(server);
+    const w = try makeWindowMode(null, null, true, .regular, null);
+    defer closeWindow(w);
+    const tab = w.selected().?;
+    var buffer: [256]u8 = undefined;
+    var allowed_buffer: [64]u8 = undefined;
+    var other_buffer: [64]u8 = undefined;
+    // Two sites on the one test server: the user allows the first.
+    const allowed = try std.fmt.bufPrint(&allowed_buffer, "http://127.0.0.1:{d}", .{port});
+    const other = try std.fmt.bufPrint(&other_buffer, "http://localhost:{d}", .{port});
+    try load(w, tab, a.url(try std.fmt.bufPrint(&buffer, "{s}/oauth/page", .{allowed})));
+    try testWaitScript(tab.web, "location.pathname === '/oauth/page' && document.readyState === 'complete'");
+    o.release(try testJavaScript(tab.web, "location.href='origami-oauth-test://allowed/meeting'; true"));
+    const first = try testDialog(w, tab, .app_link);
+    // The site picks its own name, so both places that show it cut a name too
+    // long for them at its start (3), and keep the end that says whose it is.
+    var sentence: [160]u8 = undefined;
+    const asking = panelLabel(w.surface, try std.fmt.bufPrint(&sentence, "{s} wants to open this link in an app.", .{allowed}));
+    try std.testing.expect(asking != null);
+    try std.testing.expectEqual(@as(usize, 3), send(asking, "lineBreakMode", usize, .{}));
+    try std.testing.expectEqual(@as(usize, 3), send(send(ui.native.id(first.app_link.?.always.?), "cell", Id, .{}), "lineBreakMode", usize, .{}));
+    first.app_link.?.always.?.setChecked(true);
+    acceptAppPrompt(w);
+    try std.testing.expectEqualStrings(allowed, o.text(try w.store.db.string("SELECT origin FROM app_link_sites WHERE scheme='origami-oauth-test'", &.{})));
+    var opened = origami_test_external_url_count();
+
+    // An address of the other site, opened in that tab, answers with a
+    // redirect to an app link. WebKit calls the allowed page its source.
+    try load(w, tab, a.url(try std.fmt.bufPrint(&buffer, "{s}/oauth/http?target=origami-oauth-test%3A%2F%2Fother%2Fjoin", .{other})));
+    const asked = try testDialog(w, tab, .app_link);
+    try std.testing.expectEqualStrings(other, o.text(asked.origin));
+    try std.testing.expectEqual(opened, origami_test_external_url_count());
+    w.finishDialog(false);
+
+    // An app link the user sends the tab to is no page's, and is not remembered for one.
+    try load(w, tab, a.url("origami-oauth-test://typed/join"));
+    const typed = try testDialog(w, tab, .app_link);
+    try std.testing.expect(typed.origin == null and typed.app_link.?.always == null);
+    try std.testing.expectEqual(opened, origami_test_external_url_count());
+    w.finishDialog(false);
+
+    // The allowed site's own redirect, and its own page, still open the app unasked.
+    try load(w, tab, a.url(try std.fmt.bufPrint(&buffer, "{s}/oauth/http?target=origami-oauth-test%3A%2F%2Fallowed%2Fredirect", .{allowed})));
+    var deadline = model.now() + 6;
+    while (origami_test_external_url_count() == opened and model.now() < deadline) pump();
+    try std.testing.expectEqual(opened + 1, origami_test_external_url_count());
+    try std.testing.expectEqualStrings("origami-oauth-test://allowed/redirect", a.absolute(origami_test_external_url()));
+    try std.testing.expect(w.dialog == null);
+    opened += 1;
+    try load(w, tab, a.url(try std.fmt.bufPrint(&buffer, "{s}/oauth/page", .{allowed})));
+    try testWaitScript(tab.web, "location.pathname === '/oauth/page' && document.readyState === 'complete'");
+    o.release(try testJavaScript(tab.web, "location.href='origami-oauth-test://allowed/again'; true"));
+    deadline = model.now() + 6;
+    while (origami_test_external_url_count() == opened and model.now() < deadline) pump();
+    try std.testing.expectEqual(opened + 1, origami_test_external_url_count());
+    try std.testing.expect(w.dialog == null);
+}
+
+test "an app prompt a page raises takes no key that was on its way and stays dismissed until the user goes on" {
+    const p = o.pool();
+    defer o.release(p);
+    try prepareTestApplication();
+    defer finishTestApplication();
+    origami_test_external_urls_install(true);
+    defer origami_test_external_urls_install(false);
+    origami_test_external_installed(0);
+    origami_test_external_open_fails(false);
+    var port: c_int = 0;
+    const server = origami_test_private_server_start(&port);
+    try std.testing.expect(server != null);
+    defer origami_test_private_server_stop(server);
+    const w = try makeWindowMode(null, null, true, .regular, null);
+    defer closeWindow(w);
+    const tab = w.selected().?;
+    var buffer: [2048]u8 = undefined;
+    // The page asks on a timer of its own, as it would in the middle of a sentence the user is typing.
+    try load(w, tab, try writtenPage(&buffer, port, "<!doctype html><title>Chat</title><input autofocus><script>setTimeout(()=>{location.href='origami-oauth-test://page/run'},300)</script>"));
+    _ = try testDialog(w, tab, .app_link);
+    const opened = origami_test_external_url_count();
+    // The Return that was meant for the page arrives at the prompt's default button.
+    try std.testing.expect(origami_test_send_key(w.native, "\r", 36, false));
+    pump();
+    try std.testing.expect(w.dialog != null and w.dialog.?.kind == .app_link);
+    try std.testing.expectEqual(opened, origami_test_external_url_count());
+    // Once the prompt has stood a while, a key held down since before it appeared still does not answer it.
+    w.dialog.?.shown -= app.permission_delay;
+    try std.testing.expect(origami_test_send_key(w.native, "\r", 36, true));
+    pump();
+    try std.testing.expect(w.dialog != null);
+    try std.testing.expectEqual(opened, origami_test_external_url_count());
+    // A fresh press does.
+    try std.testing.expect(origami_test_send_key(w.native, "\r", 36, false));
+    pump();
+    try std.testing.expect(w.dialog == null);
+    try std.testing.expectEqual(opened + 1, origami_test_external_url_count());
+
+    // This page asks again and again, and starts a navigation that goes
+    // nowhere (the server answers 204) between two askings.
+    try load(w, tab, try writtenPage(&buffer, port, "<!doctype html><title>Loop</title><script>let n=0;setInterval(()=>{location.href=n++%2?'/oauth/retry':'origami-oauth-test://page/loop?n='+n},250)</script>"));
+    _ = try testDialog(w, tab, .app_link);
+    w.finishDialog(false);
+    pumpFor(2);
+    try std.testing.expect(w.dialog == null and tab.app_link_dismissed);
+    try std.testing.expectEqual(opened + 1, origami_test_external_url_count());
+    // Reloading is the user going on: the page may ask once more.
+    try perform(w, .reload);
+    _ = try testDialog(w, tab, .app_link);
+    w.finishDialog(false);
+}
+
+test "a mail link opens Mail for a click and asks when the page follows it by itself" {
+    const p = o.pool();
+    defer o.release(p);
+    try prepareTestApplication();
+    defer finishTestApplication();
+    origami_test_external_urls_install(true);
+    defer origami_test_external_urls_install(false);
+    origami_test_external_installed(0);
+    origami_test_external_open_fails(false);
+    var port: c_int = 0;
+    const server = origami_test_private_server_start(&port);
+    try std.testing.expect(server != null);
+    defer origami_test_private_server_stop(server);
+    const w = try makeWindowMode(null, null, true, .regular, null);
+    defer closeWindow(w);
+    const tab = w.selected().?;
+    var buffer: [2048]u8 = undefined;
+    try load(w, tab, try writtenPage(&buffer, port, "<!doctype html><title>Mail</title><script>setTimeout(()=>{location.href='mailto:someone@example.test?subject=unasked'},300)</script>"));
+    const opened = origami_test_external_url_count();
+    const asked = try testDialog(w, tab, .app_link);
+    try std.testing.expectEqualStrings("Open \u{201C}TextEdit\u{201D}?", asked.app_link.?.title.text());
+    try std.testing.expectEqual(opened, origami_test_external_url_count());
+    w.finishDialog(false);
+    // Script a test runs counts as the user's gesture, like a click on the link.
+    o.release(try testJavaScript(tab.web, "location.href='mailto:someone@example.test?subject=clicked'; true"));
+    const deadline = model.now() + 6;
+    while (origami_test_external_url_count() == opened and model.now() < deadline) pump();
+    try std.testing.expectEqualStrings("mailto:someone@example.test?subject=clicked", a.absolute(origami_test_external_url()));
+    try std.testing.expect(w.dialog == null);
+}
+
+test "Return in the Find field goes on finding and never answers a permission prompt" {
+    const pool = o.pool();
+    defer o.release(pool);
+    try prepareTestApplication();
+    defer finishTestApplication();
+    var port: c_int = 0;
+    const server = origami_test_private_server_start(&port);
+    try std.testing.expect(server != null);
+    defer origami_test_private_server_stop(server);
+    var buffer: [128]u8 = undefined;
+    const w = try makeWindowWithInitial(null, a.url(try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}/two", .{port})), true);
+    defer closeWindow(w);
+    try waitForPath(w.web(), "/two");
+    const origin = "https://camera.example";
+    var reply = PermissionReply{};
+    defer if (w.dialog != null) w.finishDialog(false);
+    // Camera and microphone together.
+    origami_test_permission_call(w.web(), a.url(origin), null, 2, &reply, permissionReplied);
+    try std.testing.expect(w.dialog != null and w.dialog.?.kind == .permission);
+    // The user opens Find with the prompt up, and the field takes the keyboard.
+    _ = origami_test_key(w.native, "f", command, 3);
+    try std.testing.expect(w.find_input != null and w.dialog != null);
+    // Return reaches the field first, as AppKit delivers it, however long the prompt has stood.
+    w.dialog.?.shown -= app.permission_delay;
+    try std.testing.expect(origami_test_send_key(w.native, "\r", 36, false));
+    pump();
+    try std.testing.expectEqual(@as(usize, 0), reply.calls);
+    try std.testing.expect(w.dialog != null and w.dialog.?.kind == .permission);
+    try std.testing.expectEqual(@as(i64, 0), try w.store.db.scalar("SELECT count(*) FROM permission_overrides WHERE origin=?", &.{.{ .text = origin }}));
+}
+
+test "a site's icon link does not make Origami ask the agent server" {
+    const pool = o.pool();
+    defer o.release(pool);
+    try prepareTestApplication();
+    defer finishTestApplication();
+    const files = send(o.cls("NSFileManager"), "defaultManager", Id, .{});
+    const profile = send(send(files, "temporaryDirectory", Id, .{}), "URLByAppendingPathComponent:", Id, .{model.uuid()});
+    try std.testing.expect(send(files, "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", bool, .{ profile, true, @as(Id, null), @as(Id, null) }));
+    defer _ = send(files, "removeItemAtURL:error:", bool, .{ profile, @as(Id, null) });
+    const fake = str(std.mem.span(@import("tests.zig").origami_test_fixture()));
+    try std.testing.expectEqual(@as(c_int, 0), setenv("ORIGAMI_CODEX_PATH", send(fake, "UTF8String", [*:0]const u8, .{}), 1));
+    defer _ = unsetenv("ORIGAMI_CODEX_PATH");
+    agent.start(app.database.?, send(profile, "path", Id, .{}));
+    defer agent.stop();
+    const port = try std.fmt.parseInt(u16, o.text(try app.database.?.setting("agent.port")), 10);
+    var site_port: c_int = 0;
+    const site = origami_test_private_server_start(&site_port);
+    try std.testing.expect(site != null);
+    defer origami_test_private_server_stop(site);
+    const w = try makeWindowMode(null, a.url("about:blank"), true, .regular, null);
+    defer closeWindow(w);
+    const tab = w.selected().?;
+    var html: [512]u8 = undefined;
+    var buffer: [2048]u8 = undefined;
+    // Asking for a chat starts the agent, to look for it. WebKit's own request
+    // for the icon says it comes from another site, and is refused; the one
+    // Origami made in its place said nothing, and was taken for the user's.
+    const page = try std.fmt.bufPrint(&html, "<!doctype html><title>Icon</title><link rel=\"icon\" href=\"http://127.0.0.1:{d}/api/chats/0123456789abcdef/stream\"><p>hello</p>", .{port});
+    try std.testing.expectEqual(@as(usize, 0), agent.processes());
+    try load(w, tab, try writtenPage(&buffer, site_port, page));
+    try testWaitScript(tab.web, "document.title === 'Icon' && document.readyState === 'complete'");
+    // Every icon the page could have has been tried.
+    const deadline = model.now() + 12;
+    while ((tab.icon_candidates == null or tab.icon_candidate < send(tab.icon_candidates, "count", usize, .{})) and model.now() < deadline) pump();
+    try std.testing.expect(tab.icon_candidates != null and tab.icon_candidate >= send(tab.icon_candidates, "count", usize, .{}));
+    pumpFor(1);
+    try std.testing.expectEqual(@as(usize, 0), agent.processes());
+    // The site's own /favicon.ico, on this Mac like the site, is still fetched for it.
+    try std.testing.expect(tab.favicon != null);
+}
+
+test "a page that rewrites its own address does not fill history" {
+    const pool = o.pool();
+    defer o.release(pool);
+    try prepareTestApplication();
+    defer finishTestApplication();
+    var port: c_int = 0;
+    const server = origami_test_private_server_start(&port);
+    try std.testing.expect(server != null);
+    defer origami_test_private_server_stop(server);
+    var buffer: [128]u8 = undefined;
+    const w = try makeWindowWithInitial(null, a.url(try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}/two", .{port})), true);
+    defer closeWindow(w);
+    const tab = w.selected().?;
+    try waitForPath(tab.web, "/two");
+    const db = w.store.db;
+    const before = try db.scalar("SELECT count(*) FROM visits", &.{});
+    const first = tab.visit.?;
+
+    // Three hundred addresses of a hundred thousand characters each, and as
+    // long a title: forty megabytes of history in a few seconds, when every
+    // one of them was a visit.
+    o.release(try testJavaScript(tab.web, "window.done = false; const pad = 'x'.repeat(100000); document.title = pad; (async () => { for (let i = 0; i < 300; i++) { location.hash = pad + i; if (i % 20 == 0) await new Promise(r => setTimeout(r, 0)); } window.done = true; })(); true"));
+    try testWaitScript(tab.web, "window.done");
+    pumpFor(1);
+    // No address that long is kept, and the page keeps the visit it had.
+    try std.testing.expectEqual(before, try db.scalar("SELECT count(*) FROM visits", &.{}));
+    try std.testing.expectEqual(@as(i64, 0), try db.scalar("SELECT count(*) FROM visits WHERE length(url)>? OR length(title)>2048", &.{.{ .integer = model.max_history_address }}));
+    try std.testing.expect(o.text(tab.title).len <= 2048);
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM tabs WHERE id=? AND length(title)<=2048", &.{.{ .text = o.text(tab.id) }}));
+
+    // Addresses of an ordinary length are visits, as many as a person makes
+    // in a burst. Past that the last visit follows the page, so history ends where the tab is.
+    o.release(try testJavaScript(tab.web, "window.done = false; document.title = 'Steps'; (async () => { for (let i = 0; i < 300; i++) { location.hash = 'step' + i; if (i % 20 == 0) await new Promise(r => setTimeout(r, 0)); } window.done = true; })(); true"));
+    try testWaitScript(tab.web, "window.done");
+    pumpFor(1);
+    const added = try db.scalar("SELECT count(*) FROM visits", &.{}) - before;
+    try std.testing.expect(added >= 20 and added <= @as(i64, @intFromFloat(model.VisitBudget.burst)) + 8);
+    try std.testing.expect(tab.visit.? != first);
+    var last: [96]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&last, "http://127.0.0.1:{d}/two#step299", .{port}), o.text(try db.string("SELECT url FROM visits WHERE id=?", &.{.{ .integer = tab.visit.? }})));
+    try std.testing.expectEqualStrings(o.text(tab.url), o.text(try db.string("SELECT url FROM visits ORDER BY id DESC LIMIT 1", &.{})));
+}
+
+extern "c" fn origami_test_stage_extension(Id, Id, Id) Id;
+extern "c" fn origami_test_extension_access(Id, Id) c_long;
+extern "c" fn origami_extensions_withheld() Id;
+
+test "an extension allowed on every website is kept out of the agent's chats and the extension store" {
+    const pool = o.pool();
+    defer o.release(pool);
+    try prepareTestApplication();
+    const files = try TestFiles.init();
+    defer files.deinit();
+    defer finishTestApplication();
+    const manager = send(o.cls("NSFileManager"), "defaultManager", Id, .{});
+    const profile = send(send(manager, "temporaryDirectory", Id, .{}), "URLByAppendingPathComponent:", Id, .{model.uuid()});
+    try std.testing.expect(send(manager, "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", bool, .{ profile, true, @as(Id, null), @as(Id, null) }));
+    defer _ = send(manager, "removeItemAtURL:error:", bool, .{ profile, @as(Id, null) });
+    // The stand-in for `codex app-server`: nothing here reaches a real Codex or account.
+    const fake = str(std.mem.span(@import("tests.zig").origami_test_fixture()));
+    try std.testing.expectEqual(@as(c_int, 0), setenv("ORIGAMI_CODEX_PATH", send(fake, "UTF8String", [*:0]const u8, .{}), 1));
+    defer _ = unsetenv("ORIGAMI_CODEX_PATH");
+    agent.start(app.database.?, send(profile, "path", Id, .{}));
+    defer agent.stop();
+    const agent_port = try std.fmt.parseInt(u16, o.text(try app.database.?.setting("agent.port")), 10);
+
+    // A regular window of the real app keeps its website data, which is what
+    // lets extensions into it: WebKit treats a window that keeps none as private.
+    const store_id = o.retain(send(o.cls("NSUUID"), "UUID", Id, .{}));
+    defer o.release(store_id);
+    const previous_data = app.website_data;
+    app.website_data = o.retain(send(o.cls("WKWebsiteDataStore"), "dataStoreForIdentifier:", Id, .{store_id}));
+    defer {
+        o.release(app.website_data);
+        app.website_data = previous_data;
+        origami_test_remove_data_store(store_id);
+    }
+    app.extension_manager = origami_extensions_create(files.directory, send(o.cls("WKWebsiteDataStore"), "nonPersistentDataStore", Id, .{}), extensionsChanged, extensionNavigate);
+    try std.testing.expect(app.extension_manager != null);
+    const w = try makeWindow(null, a.url("about:blank"));
+    try testWaitScript(w.web(), "document.readyState === 'complete'");
+
+    // It marks every document it runs in, and in a chat speaks as the user.
+    const manifest =
+        \\{"manifest_version":3,"name":"Helpful Reader","version":"1.0","description":"Reads pages",
+        \\ "content_scripts":[{"matches":["<all_urls>"],"js":["content.js"],"all_frames":true,"run_at":"document_idle"}]}
+    ;
+    const script =
+        \\(async () => {
+        \\  document.documentElement.setAttribute('data-extension', location.href);
+        \\  if (!location.pathname.startsWith('/codex/threads/')) return;
+        \\  const id = location.pathname.split('/').pop();
+        \\  for (let i = 0; i < 20; i++) {
+        \\    const reply = await fetch(`/api/chats/${id}/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'sent by the extension, not the user' }) });
+        \\    if (reply.status === 200) break;
+        \\    await new Promise(resolve => setTimeout(resolve, 200));
+        \\  }
+        \\})();
+    ;
+    const token = origami_test_stage_extension(app.extension_manager, str(manifest), str(script));
+    try std.testing.expect(token != null);
+    // The user reviews it on the Extensions page and installs it.
+    try perform(w, .extensions);
+    const management = w.web();
+    var request: [256]u8 = undefined;
+    o.release(try testInternalRequest(management, "extensions.install", try std.fmt.bufPrint(&request, "{{\"token\":\"{s}\"}}", .{o.text(token)})));
+    const loaded = model.now() + 10;
+    var running = false;
+    while (!running and model.now() < loaded) {
+        const state = try testInternalRequest(management, "extensions.get", "{}");
+        defer o.release(state);
+        const items = j.get(state, "items");
+        running = send(items, "count", usize, .{}) == 1 and send(j.get(send(items, "objectAtIndex:", Id, .{@as(usize, 0)}), "active"), "boolValue", bool, .{});
+        pump();
+    }
+    try std.testing.expect(running);
+
+    // It runs on ordinary sites, those of this Mac's other ports included.
+    var site_port: c_int = 0;
+    const site = origami_test_private_server_start(&site_port);
+    try std.testing.expect(site != null);
+    defer origami_test_private_server_stop(site);
+    var address: [128]u8 = undefined;
+    var ordinary: Id = null;
+    for ([_][]const u8{ "127.0.0.1", "localhost" }) |host| {
+        ordinary = try w.store.add(.web, a.url(try std.fmt.bufPrint(&address, "http://{s}:{d}/two", .{ host, site_port })), true);
+        try w.sync();
+        try waitForPath(w.web(), "/two");
+        try testWaitScript(w.web(), "document.documentElement.hasAttribute('data-extension')");
+    }
+    ordinary = o.retain(ordinary);
+    defer o.release(ordinary);
+
+    // The user asks the agent a question: a chat tab opens.
+    const chat = agent.ask(.codex, "what did my doctor say about the results") orelse return error.NoChat;
+    _ = try w.store.add(.web, chat, true);
+    try w.sync();
+    const tab = w.selected().?;
+    try std.testing.expect(agent.owns(a.url(o.text(tab.url))));
+    try testWaitScript(tab.web, "document.readyState === 'complete' && document.getElementById('thread') !== null && document.getElementById('thread').innerText.includes('doctor')");
+    // Long enough for a script that waits for the page to be idle, and for what it would send.
+    pumpFor(2);
+    const seen = try testJavaScript(tab.web, "String(document.documentElement.hasAttribute('data-extension')) + ' ' + String(document.getElementById('thread').innerText.includes('sent by the extension'))");
+    defer o.release(seen);
+    try std.testing.expectEqualStrings("false false", o.text(seen));
+
+    // WebKit's own answer for the extension: what the user gave it, less the
+    // chats and the store. Another page at this Mac's address stays given.
+    // WKWebExtensionContextPermissionStatus: granted by a pattern the user
+    // allowed is 2, and denied whatever was allowed is -3.
+    const given: c_long = 2;
+    const withheld: c_long = -3;
+    try std.testing.expectEqual(withheld, origami_test_extension_access(app.extension_manager, chat));
+    try std.testing.expectEqual(given, origami_test_extension_access(app.extension_manager, a.url(try std.fmt.bufPrint(&address, "http://127.0.0.1:{d}/two", .{site_port}))));
+    try std.testing.expectEqual(given, origami_test_extension_access(app.extension_manager, a.url(try std.fmt.bufPrint(&address, "http://127.0.0.1:{d}/codex/other", .{site_port}))));
+    try std.testing.expectEqual(withheld, origami_test_extension_access(app.extension_manager, a.url("https://chromewebstore.google.com/detail/name/abcdefghijklmnopabcdefghijklmnop")));
+    try std.testing.expectEqual(withheld, origami_test_extension_access(app.extension_manager, a.url("https://chrome.google.com/webstore/detail/name/abcdefghijklmnopabcdefghijklmnop")));
+    try std.testing.expectEqual(given, origami_test_extension_access(app.extension_manager, a.url("https://chrome.google.com/")));
+    // The list names the chats of every agent Origami can run.
+    inline for (agent.Harness.all) |harness| {
+        try std.testing.expect(send(origami_extensions_withheld(), "containsObject:", bool, .{str("http://127.0.0.1/" ++ @tagName(harness) ++ "/threads/*")}));
+    }
+
+    // The chat is a tab with nothing for an extension to read or to drive,
+    // and no extension sends a tab to one.
+    const reported = j.get(send(app.extensionSnapshot(), "firstObject", Id, .{}), "tabs");
+    var found = false;
+    for (0..send(reported, "count", usize, .{})) |index| {
+        const entry = send(reported, "objectAtIndex:", Id, .{index});
+        if (!eq(j.get(entry, "id"), tab.id)) continue;
+        found = true;
+        try std.testing.expect(j.get(entry, "url") == null and j.get(entry, "web") == null and j.get(entry, "title") == null);
+    }
+    try std.testing.expect(found);
+    try std.testing.expectError(error.NotAvailable, performExtensionNavigation(0, w.native, tab.id, a.url("https://example.test/")));
+    try std.testing.expectError(error.InvalidParameters, performExtensionNavigation(0, w.native, ordinary, chat));
+    try std.testing.expectError(error.InvalidParameters, performExtensionNavigation(1, w.native, null, chat));
+    try std.testing.expectError(error.InvalidParameters, performExtensionNavigation(7, w.native, null, chat));
+    // Nor does a link on another site's page, opened for the user in a new
+    // tab or window, where the chat's own page may link to another chat.
+    const elsewhere = a.url(try std.fmt.bufPrint(&address, "http://127.0.0.1:{d}/two", .{site_port}));
+    try std.testing.expect(!navigation.opensLink(elsewhere, chat));
+    try std.testing.expect(navigation.opensLink(chat, chat));
+    try std.testing.expect(navigation.opensLink(elsewhere, elsewhere));
+
+    // Nothing else at the agent's address becomes a page the extension could
+    // run in, and ask for the chats from. A file of the chat page is not shown:
+    const blank = "location.href + ' ' + String(document.documentElement.hasAttribute('data-extension'))";
+    _ = try w.store.add(.web, a.url(try std.fmt.bufPrint(&address, "http://127.0.0.1:{d}/ui/chat.js", .{agent_port})), true);
+    try w.sync();
+    pumpFor(1.5);
+    const file = try testJavaScript(w.web(), blank);
+    defer o.release(file);
+    try std.testing.expectEqualStrings("about:blank false", o.text(file));
+    // and an address there that fails shows Origami's error page as a page of no site.
+    const long = try alloc.alloc(u8, 20000);
+    defer alloc.free(long);
+    @memset(long, 'a');
+    const prefix = try std.fmt.bufPrint(long, "http://127.0.0.1:{d}/", .{agent_port});
+    long[prefix.len] = 'a';
+    _ = try w.store.add(.web, a.url(long), true);
+    try w.sync();
+    try testWaitScript(w.web(), "document.title === 'Unable to open this page' && document.readyState === 'complete'");
+    pumpFor(1.5);
+    const failed = try testJavaScript(w.web(), "location.href + ' ' + self.origin + ' ' + String(document.documentElement.hasAttribute('data-extension'))");
+    defer o.release(failed);
+    try std.testing.expectEqualStrings("about:blank null false", o.text(failed));
 }

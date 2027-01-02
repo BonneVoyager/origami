@@ -33,9 +33,11 @@ const instructions = [
 // An answer needs the model and web search. The rest of a coding agent — the
 // user's plugins, apps, hooks and memories, image generation, sub-agents —
 // would only lengthen every prompt and start processes for every thread.
+// `view_image` reads a picture from this Mac's disk into the conversation, and
+// the pages an answer is written from must not get to ask for one.
 const disabledFeatures = [
   'plugins', 'apps', 'hooks', 'memories', 'goals', 'image_generation', 'multi_agent', 'shell_tool', 'unified_exec',
-  'computer_use', 'browser_use', 'sleep_tool', 'skill_search', 'tool_suggest',
+  'computer_use', 'browser_use', 'sleep_tool', 'skill_search', 'tool_suggest', 'view_image',
 ];
 const settings = {
   web_search: 'live',

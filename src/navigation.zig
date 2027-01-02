@@ -63,7 +63,6 @@ pub fn didStart(_: Id, _: o.Sel, web: Id, navigation: Id) callconv(.c) void {
         if (found.window.dialog) |d| if (d.tab == found.tab) {
             found.window.finishDialog(false);
         };
-        found.tab.app_link_dismissed = false;
         found.tab.clearPendingAppLink();
         if (found.tab.cell) |*cell| cell.setLoading(send(web, "isLoading", bool, .{}));
         // A load that recovers a lost response continues the visit it interrupted.
@@ -141,8 +140,18 @@ pub fn responsePolicy(_: Id, _: o.Sel, web: Id, response: Id, handler: Id) callc
 }
 /// WebKit can still report the last document's title when the URL changes.
 /// A chat title must never follow the tab into another page's saved state.
+/// The longest title Origami keeps of a page, in UTF-16 units. A page writes
+/// its own title, at any length, and the tab, its saved session and every
+/// visit in history would each keep a copy. No tab or list shows this much.
+const max_title = 1024;
+fn pageTitle(web: Id) Id {
+    const title = send(web, "title", Id, .{});
+    if (title == null or send(title, "length", usize, .{}) <= max_title) return title;
+    // End between characters, not inside one that takes several units.
+    return send(title, "substringToIndex:", Id, .{send(title, "rangeOfComposedCharacterSequenceAtIndex:", o.Range, .{@as(usize, max_title)}).location});
+}
 fn documentTitle(tab: *Tab, url: Id) Id {
-    const title = send(tab.web, "title", Id, .{});
+    const title = pageTitle(tab.web);
     if (tab.title_from_chat and eq(tab.title, title)) return null;
     if (o.text(title).len != 0) return title;
     // An untitled destination should also drop the old question in the tab strip.
@@ -153,10 +162,18 @@ fn commitVisit(w: *Window, tab: *Tab) !void {
     // The visit is to the page that arrived, not to one that may be loading next.
     const url = send(tab.web, "_committedURL", Id, .{}) orelse send(tab.web, "URL", Id, .{});
     const title = documentTitle(tab, url);
-    // An agent chat commits under a provisional address, which stops working when Origami quits.
-    const visit = if (agent.owns(url)) null else try model.recordVisit(w.store.db, url, o.text(title), model.now(), &.{}, tab.id, tab.navigation_source);
-    tab.visit = visit;
-    if (visit != null) notifyInternal(.history, w.store.db);
+    if (!agent.owns(url) and model.remembers(url) and !tab.visit_budget.take(model.now())) {
+        // The tab has recorded all the visits it may for now: its last one moves on with it.
+        if (tab.visit) |last| {
+            try model.moveVisit(w.store.db, last, url, o.text(title));
+            notifyInternal(.history, w.store.db);
+        }
+    } else {
+        // An agent chat commits under a provisional address, which stops working when Origami quits.
+        const visit = if (agent.owns(url)) null else try model.recordVisit(w.store.db, url, o.text(title), model.now(), &.{}, tab.id, tab.navigation_source);
+        tab.visit = visit;
+        if (visit != null) notifyInternal(.history, w.store.db);
+    }
     tab.navigation_pending = false;
     tab.navigation_recorded = true;
     reconcileActivity(.navigation, false);
@@ -177,7 +194,12 @@ pub fn didFailNavigation(_: Id, _: o.Sel, web: Id, navigation: Id, failure: Id) 
     if (navigation != found.tab.navigation) return;
     // A navigation whose response was lost ends here; its recovery carries on.
     if (found.tab.recovery != null and navigation != found.tab.recovery) return;
-    if (found.tab.kind == .web and web_host.showFailure(web, failure)) return;
+    if (found.tab.kind == .web) {
+        // Extensions are kept out of the agent's pages by their address, so
+        // its origin gets no other document, an error page included.
+        const apart = agent.claims(found.window.store.db, web_host.failingURL(failure));
+        if (if (apart) web_host.showFailureApart(web, failure) else web_host.showFailure(web, failure)) return;
+    }
     found.tab.awaiting_response = false;
     if (send(web, "_committedURL", Id, .{}) != null) origami_page_presented(web, navigation);
     found.tab.navigation_pending = false;
@@ -281,7 +303,7 @@ fn advanceIcon(w: *Window, tab: *Tab, offer: Id) void {
     const count = send(tab.icon_candidates, "count", usize, .{});
     while (tab.icon_candidate < count) {
         const candidate = a.url(o.text(send(tab.icon_candidates, "objectAtIndex:", Id, .{tab.icon_candidate})));
-        switch (w.iconCache().getWithOffer(candidate, model.now(), offer)) {
+        switch (w.iconCache().getWithOffer(candidate, model.now(), offer, a.url(o.text(tab.url)))) {
             .pending => return,
             .ready => |image| {
                 tab.icon_candidate += 1;
@@ -359,7 +381,8 @@ pub fn updateMetadata(w: *Window, tab: *Tab) !void {
     if (update_visit and !entered_chat) {
         const id = tab.visit.?;
         if (title != null) try db.execute("UPDATE visits SET title=? WHERE id=? AND title IS NOT ?", &.{ value(title), .{ .integer = id }, value(title) });
-        if (url_changed) try db.execute("UPDATE visits SET url=? WHERE id=? AND url IS NOT ?", &.{ value(text), .{ .integer = id }, value(text) });
+        // replaceState can also write an address of any length into the visit. It keeps the one it had.
+        if (url_changed and model.remembers(url)) try db.execute("UPDATE visits SET url=? WHERE id=? AND url IS NOT ?", &.{ value(text), .{ .integer = id }, value(text) });
     }
     try db.exec("COMMIT");
     if (entered_chat) {
@@ -422,12 +445,29 @@ pub fn websiteURL(url: Id) bool {
     }
     return false;
 }
+/// Whether Origami may open `url` in a new tab or window for the user, as a
+/// link on a page: by a Command-click, a middle click or the link's menu.
+/// WebKit checks where a page may send the user only when the page follows a
+/// link itself, and lets a load Origami starts reach what it refuses a page.
+/// A local file is loaded with access to its whole folder, so only a page
+/// that is itself a local file (`from`) has one opened. A `data:` link
+/// is never opened: its page would stand under no site's name, under an
+/// address the link wrote to read like one. A chat with the agent is opened
+/// only from the agent's own pages: its server refuses a page that follows
+/// such a link itself, and a load Origami starts would reach it as the user's.
+pub fn opensLink(from: Id, url: Id) bool {
+    if (std.ascii.eqlIgnoreCase(o.text(send(url, "scheme", Id, .{})), "data")) return false;
+    if (agent.owns(url) and !agent.owns(from)) return false;
+    return (from != null and send(from, "isFileURL", bool, .{})) or !send(url, "isFileURL", bool, .{});
+}
 /// Whether the icon of a blocked window may open `url` for the frame that
 /// asked. Origami loads that address itself, and WebKit lets such a load reach
 /// what it refuses a page: a file on this Mac, or a `data:` page that stands
 /// under no site's name. The icon opens only what the page's own window.open
 /// would have: web addresses, and a local file for a page that is one itself.
 fn opensFromIcon(action: Id, url: Id) bool {
+    // Nor a chat with the agent, which the page's own window.open is refused.
+    if (agent.owns(url)) return false;
     const scheme = o.text(send(url, "scheme", Id, .{}));
     inline for (.{ "https", "http", "about", "blob" }) |allowed| {
         if (std.ascii.eqlIgnoreCase(scheme, allowed)) return true;
@@ -442,22 +482,45 @@ fn userInitiated(action: Id) bool {
 fn redirected(action: Id) bool {
     return send(action, "respondsToSelector:", bool, .{o.sel("_isRedirect")}) and send(action, "_isRedirect", bool, .{});
 }
+/// The site that asks for an app link, which the prompt names and whose
+/// "Always allow" applies, or null when no site does. WebKit names the tab's
+/// current page as the source of every navigation Origami starts, and of
+/// every redirect that follows one, so the source frame alone would let any
+/// address the user opens in a tab borrow what they allowed the page before it.
+fn appLinkSite(tab: *Tab, action: Id) Id {
+    if (redirected(action)) {
+        // The address that answered with the redirect is asking. For the tab's
+        // own page that is the last request it was allowed; a frame's is not
+        // known here, and is never given another site's allowance.
+        const target = send(action, "targetFrame", Id, .{});
+        if (target == null or !send(target, "isMainFrame", bool, .{}) or tab.requested == null) return null;
+        return a.origin(tab.requested);
+    }
+    // An address the user sent the tab to speaks for no page.
+    if (tab.direction != null and send(action, "respondsToSelector:", bool, .{o.sel("_mainFrameNavigation")}) and
+        send(action, "_mainFrameNavigation", Id, .{}) == tab.direction) return null;
+    const source = send(action, "sourceFrame", Id, .{});
+    return if (source != null) a.origin(policies.originURL(send(source, "securityOrigin", Id, .{}))) else null;
+}
 fn openExternalNavigation(w: *Window, tab: *Tab, action: Id, url: Id) void {
     const scheme_name = send(send(url, "scheme", Id, .{}), "lowercaseString", Id, .{});
     const scheme = o.text(scheme_name);
     if (tab.kind != .web or scheme.len == 0 or std.mem.eql(u8, scheme, "origami") or extensionScheme(scheme)) return;
-    const frame = send(action, "targetFrame", Id, .{});
+    const target = send(action, "targetFrame", Id, .{});
+    const source = send(action, "sourceFrame", Id, .{});
     const gesture = userInitiated(action);
     // Download buttons often launch handlers such as magnet: through a hidden
-    // iframe. Only a user gesture lets a frame open an app, never an embedded ad.
-    if ((frame != null and !send(frame, "isMainFrame", bool, .{}) and !gesture) or send(action, "shouldPerformDownload", bool, .{})) return;
+    // iframe. Only a user gesture lets a frame open an app, never an embedded
+    // ad: not in its own frame, and not by sending the link to the tab around
+    // it or to a new window, which has no target frame at all.
+    const framed = (target != null and !send(target, "isMainFrame", bool, .{})) or (source != null and !send(source, "isMainFrame", bool, .{}));
+    if ((framed and !gesture) or send(action, "shouldPerformDownload", bool, .{})) return;
     if (tab.app_link_dismissed and !gesture) return;
     // A page cannot swap the link behind a prompt the user is about to answer.
     if (w.dialog) |d| if (d.tab == tab) return;
     const apps = app_links.handlers(url);
-    const source = send(action, "sourceFrame", Id, .{});
-    const origin = if (source != null) a.origin(policies.originURL(send(source, "securityOrigin", Id, .{}))) else null;
-    const remembered = app_links.remembered(w.store.db, if (origin != null) o.text(origin) else null, scheme, apps) catch |e| blk: {
+    const origin = appLinkSite(tab, action);
+    const remembered = app_links.remembered(w.store.db, if (app_links.rememberable(origin)) o.text(origin) else null, scheme, apps) catch |e| blk: {
         report(e);
         break :blk app_links.Remembered{};
     };
@@ -468,7 +531,9 @@ fn openExternalNavigation(w: *Window, tab: *Tab, action: Id, url: Id) void {
         if (gesture and w.selected() == tab) w.showNotice(tab, "Can\u{2019}t Open Link", std.fmt.bufPrint(&buffer, "No app on this Mac can open {s}: links.", .{scheme}) catch "No app on this Mac can open this link.");
         return;
     }
-    if (remembered.app != null or app_links.trusted(scheme)) {
+    // A mail link the user clicked opens Mail, as it always has. One the page
+    // follows by itself, in any tab and as often as it likes, asks first.
+    if (remembered.app != null or (app_links.trusted(scheme) and gesture)) {
         openApp(tab, url, remembered.app orelse send(apps, "objectAtIndex:", Id, .{@as(usize, 0)}));
         return;
     }
@@ -536,7 +601,9 @@ pub fn decidePolicy(_: Id, _: o.Sel, web: Id, action: Id, handler: Id) callconv(
     // the buttons of a navigation action 1 (left), 2 (right) and 4 (middle).
     const middle = send(action, "buttonNumber", isize, .{}) == 4;
     if (type_ == 0 and (flags & command != 0 or middle)) {
-        if (flags & option != 0) {
+        if (!opensLink(send(web, "_committedURL", Id, .{}), url)) {
+            // Nothing opens, here or in a new tab.
+        } else if (flags & option != 0) {
             _ = found.window.childWindowFrom(url, true, found.tab.visit) catch |e| {
                 report(e);
             };
@@ -548,6 +615,14 @@ pub fn decidePolicy(_: Id, _: o.Sel, web: Id, action: Id, handler: Id) callconv(
         }
         origami_policy(handler, 0);
         return;
+    }
+    const target = send(action, "targetFrame", Id, .{});
+    if (target != null and send(target, "isMainFrame", bool, .{})) {
+        _ = o.retain(url);
+        o.release(found.tab.requested);
+        found.tab.requested = url;
+        // The user chose to go on: the page they reach may ask for an app again.
+        if (userInitiated(action)) found.tab.app_link_dismissed = false;
     }
     origami_policy(handler, if (send(action, "shouldPerformDownload", bool, .{})) 2 else 3);
 }

@@ -282,7 +282,10 @@ fn validateOrigin(text: []const u8) !void {
         for (host) |c| if (std.ascii.isUpper(c)) return error.InvalidParameters;
     } else {
         if (host.len > 253 or host[0] == '.' or std.mem.indexOf(u8, host, "..") != null) return error.InvalidParameters;
-        for (host) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '.' and c != '-' and c != '_') return error.InvalidParameters;
+        // Every character a site's name can hold once WebKit has taken it,
+        // not only those a registered name has: a site with `~` in its name
+        // can be given a permission, and the user must be able to take it back.
+        for (host) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and std.mem.indexOfScalar(u8, "._-~!$&'()*+,;=", c) == null) return error.InvalidParameters;
     }
     if (end != authority.len) {
         if (authority[end] != ':') return error.InvalidParameters;
@@ -929,10 +932,15 @@ test "settings mutations canonical origins match existing address origins" {
         "https://example.test:8443", "https://xn--bcher-kva.de",   "http://[::1]",
         "http://[::1]:8080",         "https://[2001:db8::1]:8443", "https://[0:0:0:0:0:0:0:1]",
         "http://127.0.0.1",          "https://example.test.",
+        // Names no registry gives out, which a site can still answer to.
+        "https://a~b.example.test",  "https://a!$&'()*+,;=b.example.test:8443",
     };
     for (cases) |origin| {
         try validateOrigin(origin);
         try std.testing.expectEqualStrings(origin, o.text(address.origin(address.url(origin))));
+    }
+    for ([_][]const u8{ "https://a b.example.test", "https://a%7eb.example.test", "https://a<b.example.test", "https://a|b.example.test", "https://a^b.example.test", "https://A~b.example.test" }) |origin| {
+        try std.testing.expectError(error.InvalidParameters, validateOrigin(origin));
     }
 }
 

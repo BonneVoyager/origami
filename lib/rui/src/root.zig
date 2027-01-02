@@ -70,7 +70,7 @@ pub fn Spacer(scope: *Scope) Node {
 }
 
 pub fn Text(scope: *Scope, props: anytype) Node {
-    return build(scope, .text, .{ .props = &.{ .text, .size, .weight, .color, .monospaced, .selectable, .line_limit, .alignment } }, props, .{});
+    return build(scope, .text, .{ .props = &.{ .text, .size, .weight, .color, .monospaced, .selectable, .line_limit, .truncates_head, .alignment } }, props, .{});
 }
 
 pub fn Icon(scope: *Scope, props: anytype) Node {

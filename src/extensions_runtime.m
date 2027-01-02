@@ -914,6 +914,14 @@ static CGFloat BRToolbarWidth(NSUInteger count) { return BRToolbarLeading+count*
         NSMutableDictionary *hostGrants=[NSMutableDictionary new];
         for (WKWebExtensionMatchPattern *pattern in grants) hostGrants[pattern]=NSDate.distantFuture;
         context.grantedPermissionMatchPatterns=hostGrants;
+        // WebKit asks these first, so no grant reaches a page they name: no
+        // content script runs there, and its address and title stay unread.
+        NSMutableDictionary *withheld=[NSMutableDictionary new];
+        for (NSString *text in (__bridge NSArray *)origami_extensions_withheld()) {
+            WKWebExtensionMatchPattern *pattern=[[WKWebExtensionMatchPattern alloc] initWithString:text error:nil];
+            if (pattern) withheld[pattern]=NSDate.distantFuture;
+        }
+        context.deniedPermissionMatchPatterns=withheld;
         // WebKit considers a controller fresh for five seconds. Restoring an
         // installed extension afterward can fire another installation event.
         // Leave a conservative margin and fail closed after slow disk parsing.
@@ -1705,6 +1713,19 @@ static BOOL BRUnload(BREManager *manager, BREEntry *entry, NSError **error) {
     for (NSString *streamId in manager.captureTickets.allKeys) if ([manager.captureTickets[streamId].extension isEqual:entry.identifier]) [manager.captureTickets removeObjectForKey:streamId];
     if (entry.context.loaded && ![manager.controller unloadExtensionContext:entry.context error:error]) return NO;
     entry.context=nil; entry.extension=nil; return YES;
+}
+void *origami_extensions_withheld(void) {
+    // A match pattern cannot name a port, so an agent chat is named by its
+    // path on this Mac, one line for each harness in agent.zig. Nothing else
+    // there is a page: the agent's server answers a navigation only at the
+    // address of a chat.
+    static NSArray<NSString *> *patterns;
+    if (!patterns) patterns=@[
+        @"*://chromewebstore.google.com/*",
+        @"*://chrome.google.com/webstore/*",
+        @"http://127.0.0.1/codex/threads/*",
+    ];
+    return (__bridge void *)patterns;
 }
 void *origami_extensions_create(void *profileURL, void *dataStore, OrigamiExtensionsChanged changed, OrigamiExtensionsNavigate navigate) {
     NSCAssert(NSThread.isMainThread,@"Extension runtime is main-thread only");

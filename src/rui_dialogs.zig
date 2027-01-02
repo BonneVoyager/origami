@@ -29,7 +29,10 @@ pub fn webDialog(window: *app.Window, kind: WebDialogKind, message: []const u8, 
         rui.Text(scope, .{ .text = if (permission) "Website Permission" else "Website Message", .size = 20, .weight = .semibold }),
         rui.Text(scope, .{ .text = message, .size = 14 }),
         rui.Spacer(scope),
-        rui.Text(scope, .{ .text = origin, .size = 11, .color = .secondary, .line_limit = 1 }),
+        // The site writes its own name, and a long one must not lose its end:
+        // what stays of accounts.example.com.more.attacker.test when it is cut
+        // there reads as another site's.
+        rui.Text(scope, .{ .text = origin, .size = 11, .color = .secondary, .line_limit = 1, .truncates_head = true }),
         // A page decides when its messages appear and when it asks for a
         // permission, and all of these dialogs share a place in the window. A
         // user answering one message after another must not find Allow where

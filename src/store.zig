@@ -455,12 +455,47 @@ pub fn takeVisitSource(db: Database, tab: o.Id, fallback: ?i64) !?i64 {
     try db.execute("DELETE FROM pending_visit_sources WHERE tab_id=?", &.{obj(tab)});
     return source;
 }
+/// The longest address history keeps, which is also Firefox's bound. A page
+/// writes its own address, at any length and as often as it likes, and every
+/// visit would keep a copy.
+pub const max_history_address = 64 * 1024;
 fn historyAddress(url: o.Id) ?[]const u8 {
     const scheme = o.text(o.send(url, "scheme", o.Id, .{}));
     if (!std.mem.eql(u8, scheme, "http") and !std.mem.eql(u8, scheme, "https") and !std.mem.eql(u8, scheme, "file")) return null;
     const raw = a.absolute(url);
+    if (raw.len > max_history_address) return null;
     return if (a.isDuckAIChat(raw)) null else raw;
 }
+/// Whether history keeps a visit to `url`: a page the user can go back to,
+/// at an address of a length worth keeping.
+pub fn remembers(url: o.Id) bool {
+    return historyAddress(url) != null;
+}
+/// Moves a visit on to the address and title its tab has reached, instead of
+/// recording another: what a tab does once it has used up `VisitBudget`.
+pub fn moveVisit(db: Database, id: i64, url: o.Id, title: []const u8) !void {
+    const u = historyAddress(url) orelse return;
+    try db.execute("UPDATE visits SET url=?,title=? WHERE id=?", &.{ t(u), t(if (title.len == 0) u else title), .{ .integer = id } });
+}
+/// How many visits one tab may add to history. A person follows links, goes
+/// back and moves about a page at the pace of a person, with a burst now and
+/// then. A page can change its own address thousands of times a second, and
+/// each change would be a visit. Past the budget the tab's last visit follows
+/// it instead, so history still ends where the tab is.
+pub const VisitBudget = struct {
+    pub const burst: f64 = 30;
+    /// Seconds for one more visit to be earned.
+    pub const interval: f64 = 2;
+    left: f64 = burst,
+    at: f64 = 0,
+    pub fn take(self: *VisitBudget, time: f64) bool {
+        self.left = @min(burst, self.left + @max(0, time - self.at) / interval);
+        self.at = time;
+        if (self.left < 1) return false;
+        self.left -= 1;
+        return true;
+    }
+};
 pub fn recordVisit(db: Database, url: o.Id, title: []const u8, at: f64, aliases: []const o.Id, tab: o.Id, source: ?i64) !?i64 {
     const u = historyAddress(url) orelse return null;
     try db.exec("BEGIN IMMEDIATE");
@@ -1031,6 +1066,50 @@ test "Duck.ai prompts stay out of new visits, aliases and old history suggestion
     const rows = try history(db, "private", 100, 0);
     defer rows.deinit();
     try std.testing.expect(!try rows.next());
+}
+
+test "history keeps no address longer than its bound and a tab's visits come at a person's pace" {
+    const p = o.pool();
+    defer o.release(p);
+    const db = try Database.openEphemeral();
+    defer db.deinit();
+    const long = try std.testing.allocator.alloc(u8, max_history_address + 1);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'x');
+    const prefix = "https://history.test/#";
+    @memcpy(long[0..prefix.len], prefix);
+    // One byte over the bound is not kept, as a visit or as another address of one.
+    try std.testing.expect(!remembers(a.url(long)));
+    try std.testing.expect(try record(db, a.url(long), "Long", 1, &.{}) == null);
+    try std.testing.expect(remembers(a.url(long[0..max_history_address])));
+    const kept = (try record(db, a.url("https://history.test/"), "Kept", 2, &.{a.url(long)})).?;
+    try std.testing.expectEqual(@as(i64, 1), try db.scalar("SELECT count(*) FROM visits", &.{}));
+    try std.testing.expectEqual(@as(i64, 0), try db.scalar("SELECT count(*) FROM visit_links", &.{}));
+    // A visit that moves on keeps its place and takes the new address, unless history does not keep that one.
+    try moveVisit(db, kept, a.url("https://history.test/next"), "Next");
+    try moveVisit(db, kept, a.url(long), "Long");
+    try moveVisit(db, kept, a.url("origami://settings/"), "Settings");
+    try std.testing.expectEqualStrings("https://history.test/next", o.text(try db.string("SELECT url FROM visits WHERE id=?", &.{.{ .integer = kept }})));
+    try std.testing.expectEqualStrings("Next", o.text(try db.string("SELECT title FROM visits WHERE id=?", &.{.{ .integer = kept }})));
+
+    var budget = VisitBudget{};
+    var taken: usize = 0;
+    // A thousand navigations in one instant are a burst's worth of visits.
+    for (0..1000) |_| {
+        if (budget.take(100)) taken += 1;
+    }
+    try std.testing.expectEqual(@as(usize, @intFromFloat(VisitBudget.burst)), taken);
+    // Time earns more, one at a time and never more than a burst.
+    try std.testing.expect(!budget.take(100 + VisitBudget.interval / 2));
+    try std.testing.expect(budget.take(100 + VisitBudget.interval));
+    try std.testing.expect(!budget.take(100 + VisitBudget.interval));
+    taken = 0;
+    for (0..1000) |_| {
+        if (budget.take(100000)) taken += 1;
+    }
+    try std.testing.expectEqual(@as(usize, @intFromFloat(VisitBudget.burst)), taken);
+    // A clock that steps back takes nothing away and gives nothing.
+    try std.testing.expect(!budget.take(5));
 }
 
 test "history ordering literal search aliases deletion and zoom persistence" {

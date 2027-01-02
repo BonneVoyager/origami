@@ -252,6 +252,7 @@ pub const Tab = struct {
     awaiting_response: bool = false,
     navigation_pending: bool = false,
     navigation_recorded: bool = false,
+    visit_budget: model.VisitBudget = .{},
     cell: ?tab_cell.Cell = null,
     /// The tab this one was opened from, when it was opened from one.
     source: Id = null,
@@ -265,9 +266,15 @@ pub const Tab = struct {
     icon_generation: u64 = 0,
     web_icon_offered: bool = false,
     blocked_popup: ?BlockedPopup = null,
-    /// Set when the user cancels an app prompt. The document can ask again only
-    /// from a user gesture, so a script cannot reopen the prompt in a loop.
+    /// Set when the user cancels an app prompt, or the page takes it away by
+    /// navigating. The tab can ask again only from a user gesture, until the
+    /// user sends it somewhere: a script cannot reopen the prompt in a loop,
+    /// not even by starting a navigation that goes nowhere in between.
     app_link_dismissed: bool = false,
+    /// The address of the last request WebKit was allowed to make for the
+    /// tab's own page. When that address answers with a redirect to an app
+    /// link, it is the one asking, not the page the tab is leaving.
+    requested: Id = null,
     /// An app link requested while the tab was in the background. Like Chrome's
     /// tab-modal prompt, it is shown when the user selects the tab, unless the
     /// tab navigates first.
@@ -297,6 +304,8 @@ pub const Tab = struct {
         _ = o.retain(asked);
         o.release(self.direction);
         self.direction = asked;
+        // Where the user sends the tab may ask for an app again.
+        if (asked != null) self.app_link_dismissed = false;
     }
     fn deinit(self: *Tab) void {
         agent.left(o.text(self.url), "");
@@ -330,6 +339,7 @@ pub const Tab = struct {
         o.release(self.last_url);
         o.release(self.navigation);
         o.release(self.direction);
+        o.release(self.requested);
         alloc.destroy(self);
     }
     pub fn stopObserving(self: *Tab) void {
@@ -1968,9 +1978,10 @@ pub const Window = struct {
     pub fn showAppLink(self: *Window, tab: *Tab, url: Id, scheme: []const u8, origin: Id, apps: Id) void {
         const choices = send(apps, "count", usize, .{});
         const host = if (origin != null) send(a.url(o.text(origin)), "host", Id, .{}) else null;
+        const rememberable = app_links.rememberable(origin);
         var h: f64 = 162;
         if (choices > 1) h += 72;
-        if (origin != null) h += 30;
+        if (rememberable) h += 30;
         const surface = self.presentDialog(.{ .tab = tab, .block = null, .kind = .app_link, .origin = o.retain(origin) }, h);
         const panel = surface.panel;
         const w = surface.width;
@@ -1980,7 +1991,10 @@ pub const Window = struct {
         var buffer: [512]u8 = undefined;
         const title = ui.label(v(panel), .{ .text = "", .frame = o.rect(84, 24, w - 108, 26), .font_size = 20, .color = .primary });
         const requester = if (origin != null) o.text(origin) else "This page";
-        _ = ui.label(v(panel), .{ .text = std.fmt.bufPrint(&buffer, "{s} wants to open this link in an app.", .{requester}) catch requester, .frame = o.rect(84, 54, w - 108, 20), .font_size = 13, .color = .secondary });
+        const asking = ui.label(v(panel), .{ .text = std.fmt.bufPrint(&buffer, "{s} wants to open this link in an app.", .{requester}) catch requester, .frame = o.rect(84, 54, w - 108, 20), .font_size = 13, .color = .secondary });
+        // A long name is cut at its start (NSLineBreakByTruncatingHead is 3),
+        // where it cannot be made to read as another site's.
+        send(ui.native.id(asking), "setLineBreakMode:", void, .{@as(usize, 3)});
         const link = ui.label(v(panel), .{ .text = a.absolute(url), .frame = o.rect(84, 78, w - 108, 16), .font_size = 11, .monospaced = true, .color = .secondary });
         send(ui.native.id(link), "setLineBreakMode:", void, .{@as(usize, 4)});
         send(ui.native.id(link), "setToolTip:", void, .{str(a.absolute(url))});
@@ -1998,8 +2012,9 @@ pub const Window = struct {
             y += 42;
         }
         var always: ?ui.Checkbox = null;
-        if (origin != null) {
+        if (rememberable) {
             always = self.ui_scope.checkbox(v(panel), .{ .title = std.fmt.bufPrint(&buffer, "Always allow {s} to open {s}: links in this app", .{ o.text(host), scheme }) catch "Always allow this site to open these links", .frame = o.rect(22, y, w - 46, 22) });
+            send(send(ui.native.id(always.?), "cell", Id, .{}), "setLineBreakMode:", void, .{@as(usize, 3)});
             y += 30;
         }
         // Last, so while hidden it only adds space above the buttons.
@@ -2026,7 +2041,10 @@ pub const Window = struct {
     }
     pub fn finishDialog(self: *Window, accepted: bool) void {
         const d = self.dialog orelse return;
-        if (accepted and d.kind == .permission and uptime() - d.shown < permission_delay) return;
+        // A prompt the page chose the moment for can take a click or a key
+        // that was already on its way to the page. Opening an app with the
+        // page's link waits like allowing a permission does.
+        if (accepted and (d.kind == .permission or d.kind == .app_link) and uptime() - d.shown < permission_delay) return;
         const text = if (accepted and self.dialog_input != null) str(ui.native.textField(self.dialog_input).text()) else null;
         if (d.kind == .permission and accepted) savePermission(self, d, .allow);
         if (d.app_link) |link| {
@@ -2091,10 +2109,14 @@ pub fn extensionsChanged() callconv(.c) void {
     syncCaptures();
     for (windows.items) |w| if (!w.closed) w.layout();
 }
+/// Whether extensions are told of the tab's page. A chat with Origami's agent
+/// is the user speaking to it, so it is kept as an internal page is: a tab
+/// with no page, address or title for an extension to read or to drive.
 pub fn extensionVisible(tab: *Tab) bool {
     if (tab.kind != .web) return false;
     const text = o.text(tab.url);
     if (text.len == 0 or std.mem.eql(u8, text, "about:blank") or std.mem.startsWith(u8, text, "about:blank#")) return true;
+    if (agent.owns(a.url(text))) return false;
     const scheme = o.text(send(a.url(text), "scheme", Id, .{}));
     return std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https");
 }
@@ -2159,6 +2181,8 @@ pub fn performExtensionNavigation(op: c_int, native: Id, tab_id: Id, url: Id) !I
         const absolute = a.absolute(url);
         const blank = std.mem.eql(u8, absolute, "about:blank") or std.mem.startsWith(u8, absolute, "about:blank#");
         if (!std.ascii.eqlIgnoreCase(scheme, "https") and !std.ascii.eqlIgnoreCase(scheme, "http") and !blank) return error.InvalidParameters;
+        // Nor a chat with the agent: opening one asks the agent for it.
+        if (agent.owns(url)) return error.InvalidParameters;
     }
     if (op == 4 or op == 7) {
         // A sign-in page gets what a website's own sign-in pop-up gets: a small
@@ -2179,7 +2203,7 @@ pub fn performExtensionNavigation(op: c_int, native: Id, tab_id: Id, url: Id) !I
         if (eq(candidate.id, tab_id) and extensionVisible(candidate)) break candidate;
     } else return error.NotAvailable;
     switch (op) {
-        0 => try load(w, tab, url),
+        0 => try loadUnasked(w, tab, url),
         2 => {
             try w.store.select(tab.id);
             try w.sync();
@@ -2321,25 +2345,38 @@ fn userAgent() Id {
     var buf: [512]u8 = undefined;
     return str(std.fmt.bufPrint(&buf, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{s} Safari/605.1.15", .{if (version == null) "26.0" else o.text(version)}) catch unreachable);
 }
+/// Sends the tab where the user asked: it says so at once.
 pub fn load(w: *Window, tab: *Tab, url: Id) !void {
+    return send_(w, tab, url, true);
+}
+/// Sends the tab where something other than the user chose: an extension
+/// did. A tab that shows a page goes on naming that page until the
+/// destination replaces it, as for a link the page follows itself. Otherwise
+/// the address of a site the user trusts would stand over a page that is
+/// still on screen, and still running, for as long as that site takes to answer.
+pub fn loadUnasked(w: *Window, tab: *Tab, url: Id) !void {
+    return send_(w, tab, url, tab.web == null or send(tab.web, "_committedURL", Id, .{}) == null);
+}
+fn send_(w: *Window, tab: *Tab, url: Id, asked: bool) !void {
     try model.ensureVisitSource(w.store.db, tab.id, tab.visit);
     w.ensureWebView(tab);
     if (w.file_panel) |panel| if (panel.tab == tab) w.cancelFilePanel();
     if (w.dialog) |d| if (d.tab == tab) {
         w.finishDialog(false);
     };
-    w.navigationIcon(tab, url);
-    o.release(tab.url);
-    tab.url = o.retain(str(a.absolute(url)));
-    w.updateTabMetadata(tab);
-    try w.store.savePage(tab.id, url, null);
-    send(tab.web, "setPageZoom:", void, .{try model.zoom(w.store.db, url)});
-    if (send(url, "isFileURL", bool, .{})) {
-        tab.direct(send(tab.web, "loadFileURL:allowingReadAccessToURL:", Id, .{ url, send(url, "URLByDeletingLastPathComponent", Id, .{}) }));
-    } else {
-        const request = send(o.cls("NSURLRequest"), "requestWithURL:", Id, .{url});
-        tab.direct(send(tab.web, "loadRequest:", Id, .{request}));
+    if (asked) {
+        w.navigationIcon(tab, url);
+        o.release(tab.url);
+        tab.url = o.retain(str(a.absolute(url)));
+        w.updateTabMetadata(tab);
+        try w.store.savePage(tab.id, url, null);
     }
+    send(tab.web, "setPageZoom:", void, .{try model.zoom(w.store.db, url)});
+    const navigation_ = if (send(url, "isFileURL", bool, .{}))
+        send(tab.web, "loadFileURL:allowingReadAccessToURL:", Id, .{ url, send(url, "URLByDeletingLastPathComponent", Id, .{}) })
+    else
+        send(tab.web, "loadRequest:", Id, .{send(o.cls("NSURLRequest"), "requestWithURL:", Id, .{url})});
+    tab.direct(if (asked) navigation_ else null);
     if (w.native_page != null and tab == w.selected()) {
         if (w.palette_embedded) w.dismissPalette();
         w.clearNativePage();
@@ -2590,6 +2627,7 @@ pub fn perform(w: *Window, action: Action) !void {
         .reload, .reload_origin => {
             if (w.selected()) |tab| {
                 if (pageForKind(tab.kind)) |page| internal_bridge.load(tab.web, page) else {
+                    tab.app_link_dismissed = false;
                     _ = if (action == .reload) send(tab.web, "reload", Id, .{}) else send(tab.web, "reloadFromOrigin", Id, .{});
                 }
             }
@@ -3299,6 +3337,13 @@ fn dismissFindCallback(w: *Window, _: ui.Button) void {
     w.dismissFind();
 }
 fn dialogAccept(w: *Window, _: ui.Button) void {
+    // A key held down since before the prompt appeared goes on repeating into
+    // its default button. Only a fresh press answers a page's app prompt.
+    if (w.dialog) |d| if (d.kind == .app_link) {
+        const event = send(application, "currentEvent", Id, .{});
+        // NSEventTypeKeyDown is 10.
+        if (event != null and send(event, "type", usize, .{}) == 10 and send(event, "isARepeat", bool, .{})) return;
+    };
     w.finishDialog(true);
 }
 fn dialogCancel(w: *Window, _: ui.Button) void {
@@ -3340,7 +3385,10 @@ pub fn textCommand(w: *Window, field: ui.TextField, key: ui.Command) bool {
     }
     if (id != w.input) {
         if (key == .submit) {
-            if (w.dialog != null) w.finishDialog(true) else w.find(currentModifiers() & shift != 0);
+            // The Find field can be open, and typed in, while a page asks for
+            // something. Return there goes on finding: it is no answer to a
+            // prompt, least of all one that Return is kept from answering.
+            if (w.dialog != null and id != w.find_input) w.finishDialog(true) else w.find(currentModifiers() & shift != 0);
             return true;
         }
         return false;

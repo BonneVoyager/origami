@@ -27,10 +27,22 @@ static BOOL servedAsIcon(CGImageSourceRef source) {
     return type && [@[@"public.png", @"com.microsoft.ico", @"public.jpeg", @"com.compuserve.gif", @"org.webmproject.webp"] containsObject:type];
 }
 
+// The bytes are capped, but not the picture they describe: a hundred
+// kilobytes can name tens of thousands of pixels a side, and drawing even a
+// 32-pixel thumbnail of it decodes every one of them, a gigabyte at a time,
+// in this process. No icon is larger than a couple of thousand pixels.
+static BOOL iconSized(CGImageSourceRef source) {
+    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    NSNumber *width = properties[(__bridge NSString *)kCGImagePropertyPixelWidth];
+    NSNumber *height = properties[(__bridge NSString *)kCGImagePropertyPixelHeight];
+    if (![width isKindOfClass:NSNumber.class] || ![height isKindOfClass:NSNumber.class]) return NO;
+    return width.integerValue > 0 && height.integerValue > 0 && width.integerValue <= 2048 && height.integerValue <= 2048;
+}
+
 static NSImage *decode(NSData *data) {
     if (!data.length || data.length > 256 * 1024) return nil;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-    CGImageRef bitmap = source && servedAsIcon(source) ? CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)@{
+    CGImageRef bitmap = source && servedAsIcon(source) && iconSized(source) ? CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)@{
         (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @32,
         (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES}) : NULL;
@@ -39,6 +51,7 @@ static NSImage *decode(NSData *data) {
     CGImageRelease(bitmap);
     return result;
 }
+extern bool origami_icon_may_follow(void *asked, void *next);
 @interface OrigamiIconRequest : NSObject <NSURLSessionDataDelegate>
 @property(strong) NSMutableData *data;
 @property void *context;
@@ -48,6 +61,10 @@ static NSImage *decode(NSData *data) {
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completion {
     BOOL valid = [response isKindOfClass:NSHTTPURLResponse.class] && ((NSHTTPURLResponse *)response).statusCode == 200 && response.expectedContentLength <= 256 * 1024;
     completion(valid ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
+}
+// A redirect is the icon's server choosing where Origami goes next.
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completion {
+    completion(origami_icon_may_follow((__bridge void *)task.originalRequest.URL, (__bridge void *)request.URL) ? request : nil);
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
     if (self.data.length + data.length > 256 * 1024) { [task cancel]; return; }

@@ -293,12 +293,14 @@ pub const Toolbar = struct {
             .failed => "exclamationmark.circle",
             .none => if (file) "doc" else null,
         };
+        var named = false;
         const text = if (internal)
             (if (empty) tab.?.kind.title() else std.mem.trimEnd(u8, raw, "/"))
         else if (empty)
             "Search or enter address"
         else if (urls.origin(url)) |origin| blk: {
             const value = o.text(origin);
+            named = true;
             break :blk value[std.mem.indexOf(u8, value, "://").? + 3 ..];
         } else if (file)
             o.text(send(url, "lastPathComponent", o.Id, .{}))
@@ -310,8 +312,10 @@ pub const Toolbar = struct {
         if (symbol) |name| self.glyph.setSymbol(name);
         const warning = origami_appearance_warning_color();
         send(id(self.glyph), "setContentTintColor:", void, .{if (state == .insecure) warning else native.color("secondaryLabelColor")});
-        // Keep the domain suffix visible, even in a narrow sidebar.
-        send(id(self.label), "setLineBreakMode:", void, .{@as(usize, if (empty) 4 else 5)});
+        // Keep the domain suffix visible, even in a narrow sidebar. A site's
+        // name is cut at its start alone (3): cut in the middle (5), what stays
+        // of accounts.example.com.more.attacker.test begins as another site's.
+        send(id(self.label), "setLineBreakMode:", void, .{@as(usize, if (empty) 4 else if (named) 3 else 5)});
         self.label.setText(text);
         self.label.setColor(if ((empty and !internal) or state == .failed) .secondary else .primary);
         self.note.setText(note);

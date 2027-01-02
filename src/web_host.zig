@@ -9,7 +9,7 @@ extern "c" var NSURLErrorFailingURLErrorKey: o.Id;
 extern "c" var NSURLErrorFailingURLStringErrorKey: o.Id;
 extern "c" fn origami_geolocation_configure(o.Id) void;
 
-fn failingURL(failure: o.Id) o.Id {
+pub fn failingURL(failure: o.Id) o.Id {
     const info = o.send(failure, "userInfo", o.Id, .{});
     if (o.send(info, "objectForKey:", o.Id, .{NSURLErrorFailingURLErrorKey})) |url| return url;
     const text = o.send(info, "objectForKey:", o.Id, .{NSURLErrorFailingURLStringErrorKey}) orelse return null;
@@ -28,6 +28,16 @@ fn escaped(text: o.Id) o.Id {
 /// instead of displaying the previous page under the attempted address.
 /// Keep the original scheme even if HTTPS fails before the handshake.
 pub fn showFailure(web: o.Id, failure: o.Id) bool {
+    return show(web, failure, false);
+}
+/// The same page, as a document of no site. The page above is a document of
+/// the address that failed, as the page that did not arrive would have been,
+/// and so is open to whatever is let into that site's pages. This one is for
+/// an address whose pages let nothing in.
+pub fn showFailureApart(web: o.Id, failure: o.Id) bool {
+    return show(web, failure, true);
+}
+fn show(web: o.Id, failure: o.Id, apart: bool) bool {
     if (failure == null) return false;
     const code = o.send(failure, "code", isize, .{});
     const domain = o.send(failure, "domain", o.Id, .{});
@@ -56,7 +66,8 @@ pub fn showFailure(web: o.Id, failure: o.Id) bool {
     ));
     append(html, escaped(o.send(failure, "localizedDescription", o.Id, .{})));
     append(html, o.string("</p><p>Check the connection and reload to try again.</p>"));
-    o.send(web, "_loadAlternateHTMLString:baseURL:forUnreachableURL:", void, .{ html, url, url });
+    const base = if (apart) o.send(o.cls("NSURL"), "URLWithString:", o.Id, .{o.string("about:blank")}) else url;
+    o.send(web, "_loadAlternateHTMLString:baseURL:forUnreachableURL:", void, .{ html, base, url });
     return true;
 }
 

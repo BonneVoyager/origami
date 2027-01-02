@@ -103,6 +103,9 @@ fn website(connection: *Connection, request: *const Request, arena: Allocator) !
     if (startsWith(u8, path, "/fido/")) return fido(connection, request);
     if (eql(u8, path, "/codex")) return codexWebSocket(connection, request, arena);
     if (startsWith(u8, path, "/res/") or startsWith(u8, path, "/test/")) return repositoryFile(connection, path[1..], arena);
+    // A page a test writes itself, for what only a page's own script can do:
+    // script a test runs in a page counts as the user's gesture.
+    if (eql(u8, path, "/written")) return page(connection, request.param(arena, "html") orelse "<!doctype html>");
 
     if (eql(u8, path, "/callback")) {
         const copy: OauthCallback = .{ .path = try gpa.dupe(u8, target), .method = try gpa.dupe(u8, request.method) };

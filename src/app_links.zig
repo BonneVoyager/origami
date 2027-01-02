@@ -2,6 +2,7 @@
 //! allowed to open them without asking.
 const std = @import("std");
 const o = @import("objc.zig");
+const a = @import("address.zig");
 const sql = @import("database.zig");
 const Id = o.Id;
 
@@ -74,6 +75,13 @@ pub fn validScheme(scheme: []const u8) bool {
     if (scheme.len == 0 or scheme.len > 64 or !std.ascii.isLower(scheme[0])) return false;
     for (scheme) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '+' and c != '-' and c != '.') return false;
     return true;
+}
+
+/// Whether "Always allow" can be offered to, and used for, `origin`. Anyone
+/// on the network can answer in the name of a site that is reached without
+/// encryption, and would be given what the user allowed it.
+pub fn rememberable(origin: Id) bool {
+    return origin != null and a.secure(a.url(o.text(origin)));
 }
 
 pub const Remembered = struct { allowed: bool = false, app: Id = null, forgotten: bool = false };

@@ -135,6 +135,7 @@ public enum ReactiveProp: UInt8, CaseIterable, Hashable, Sendable {
     case background = 48
     case borderColor = 49
     case edgeFade = 50
+    case truncatesHead = 51
 }
 
 public enum ReactiveEvent: UInt8, CaseIterable, Hashable, Sendable {
