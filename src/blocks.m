@@ -18,13 +18,14 @@ void origami_present_page(WKWebView *web, WKNavigation *navigation) {
 }
 
 void origami_policy(void *block, long policy) { ((__bridge void (^)(WKNavigationActionPolicy))block)(policy); }
-void origami_find(void *web, void *query, bool backwards, void *context, void (*done)(void *, bool)) {
+void origami_find(WKWebView *web, NSString *query, bool backwards, void (*done)(WKWebView *, NSString *, bool)) {
     WKFindConfiguration *configuration = [WKFindConfiguration new];
     configuration.backwards = backwards;
     configuration.caseSensitive = NO;
     configuration.wraps = YES;
-    [(__bridge WKWebView *)web findString:(__bridge NSString *)query withConfiguration:configuration completionHandler:^(WKFindResult *result) {
-        done(context, result.matchFound);
+    __weak WKWebView *weakWeb = web;
+    [web findString:query withConfiguration:configuration completionHandler:^(WKFindResult *result) {
+        done(weakWeb, query, result.matchFound);
     }];
 }
 void *origami_block_copy(void *block) { return (__bridge_retained void *)[(__bridge id)block copy]; }

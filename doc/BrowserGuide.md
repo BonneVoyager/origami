@@ -15,6 +15,8 @@ Choose **Switch to Vertical Tabs** in the command palette. When you open a link
 in a new tab, it nests under the tab that opened it. Hover over the group and
 click the control that replaces the parent tab's favicon to fold or unfold
 the group. Folding a group that contains the selected tab selects the parent.
+To keep tabs in a flat list, turn off **Trails** in Settings or the tab bar
+menu.
 
 Drag the sidebar edge to set its width between 140 and 600 points.
 Double-click to restore the default of 242 points. Origami saves the width
